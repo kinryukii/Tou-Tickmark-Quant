@@ -16,7 +16,8 @@ def pred(asset, day, score, fold=1):
 
 def bar(asset, day, kind, price, volume=100000):
     return dict(asset=asset, at=time(day, "14:30" if kind == "open" else "21:00"),
-                kind=kind, price=price, volume=volume, price_basis="as_traded", currency="USD",
+                kind=kind, known_at=time(day, "14:30" if kind == "open" else "21:00"),
+                price=price, volume=volume, price_basis="as_traded", currency="USD",
                 settle_at=time(day + 1, "14:30"), split_ratio=1, dividend_per_share=0,
                 ex_at=None, pay_at=None)
 
@@ -103,6 +104,8 @@ class ReplayTests(unittest.TestCase):
         b = bar("A", 4, "open", 10)
         with self.assertRaises(ValueError):
             run(rows, [dict(b, currency="JPY")])
+        with self.assertRaisesRegex(ValueError, "known_at"):
+            run(rows, [dict(b, known_at=None)])
         with self.assertRaises(ValueError):
             run(rows, [dict(b, split_ratio=2, ex_at=time(3, "14:30"))])
 
@@ -160,6 +163,102 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(res["journal"], [])
         self.assertEqual(res["metrics"]["status_counts"], {"missing_score_cash": 1, "missing_decision_reference": 1})
 
+
+
+    def test_same_open_orders_are_committed_before_realized_capacity(self):
+        rows = [pred("A", 3, 1), pred("B", 3, 1)]
+        tape = [bar("A", 3, "close", 10), bar("B", 3, "close", 10),
+                bar("A", 4, "open", 20), bar("B", 4, "open", 10),
+                bar("A", 10, "close", 10), bar("B", 10, "close", 10)]
+        def batch(volume):
+            changed = [dict(r, volume=volume) if r is tape[2] else r for r in tape]
+            return run(rows, changed)
+        results = [batch(v) for v in (100000, 0, None)]
+        submissions = [[(e["asset"], e["target"], e["quantity"], e["limit_price"])
+                        for e in out["journal"] if e["type"] == "order"] for out in results]
+        self.assertTrue(submissions[0])
+        self.assertEqual(submissions[0], submissions[1])
+        self.assertEqual(submissions[0], submissions[2])
+        for res in results:
+            types = [e["type"] for e in res["journal"] if e["at"] == time(4, "14:30")]
+            self.assertTrue(types[0] == "order")
+            if "fill" in types:
+                self.assertLess(max(i for i,k in enumerate(types) if k == "order"), types.index("fill"))
+
+    def test_future_shocks_future_members_and_labels_preserve_prefix_orders_and_fills(self):
+        rows = [pred("A", 3, 2), pred("A", 4, -1)]
+        tape = [bar("A", 2, "close", 12),
+                dict(bar("A", 3, "close", 50), known_at=time(4, "21:01")),
+                bar("A", 4, "open", 10, 10000), bar("A", 4, "close", 11),
+                bar("A", 5, "open", 10), bar("A", 10, "close", 10)]
+        res = run(rows, tape)
+        shocked = [dict(b) for b in tape]
+        shocked[1]["price"] = 600
+        shocked[3].update(price=99, volume=999999999)
+        shocked[4].update(price=1, volume=0)
+        shocked[5]["price"] = 999
+        # The future member's historical dividend and split cannot create events in today's account.
+        extra = dict(bar("LATER", 4, "open", 11), split_ratio=3, dividend_per_share=1,
+                     ex_at=time(4, "14:30"), pay_at=time(5, "14:30"), dividend_category="us_ordinary_treaty")
+        future = [dict(rows[0], y=-99999, label_missing_reason="new realization"),
+                  dict(rows[1], prediction=100000, y=12345), pred("LATER", 5, 9)]
+        changed = run(future, shocked + [extra])
+        cutoff = time(4, "14:30")
+        prefix = lambda group, k: [v for v in group[k] if v["at"] <= cutoff]
+        self.assertEqual(prefix(res, "journal"), prefix(changed, "journal"))
+        a = next(t for t in res["trace"] if t["fill_id"])
+        b = next(t for t in changed["trace"] if t["fill_id"])
+        self.assertEqual(a, b)
+        self.assertEqual(a["decision_reference_price"], 12)
+        self.assertEqual(a["at"], time(4, "14:30"))
+
+    def test_missing_prediction_row_fails_instead_of_reallocating_other_sleeves(self):
+        rows = [pred("A", 3, 2), pred("B", 3, 1)]
+        meta = {r["sample_id"]: {"trade_eligible": True} for r in rows}
+        with self.assertRaisesRegex(ValueError, "coverage"):
+            replay_scores(rows[:1], meta, [], initial_cash=100, scenario="normal")
+
+    def test_intraday_earliest_never_fills_at_earlier_open_or_from_closing_volume(self):
+        r = dict(pred("A", 3, 1), available_at=time(4, "15:30"))
+        tape = [bar("A", 3, "close", 10), bar("A", 4, "open", 7, 999999),
+                bar("A", 4, "close", 8, 99999999), bar("A", 5, "open", 12, None),
+                bar("A", 5, "close", 12, 99999999), bar("A", 6, "open", 9, 10),
+                bar("A", 10, "close", 9)]
+        out = run([r], tape)
+        fills = [t for t in out["trace"] if t["fill_id"]]
+        self.assertEqual([(v["at"], v["filled_quantity"]) for v in fills], [(time(6, "14:30"), 1)])
+        self.assertIn("missing_execution_quote", out["metrics"]["evaluation_issues"])
+        self.assertIn("missing_execution_volume", out["metrics"]["evaluation_issues"])
+
+
+    def test_unreported_window_outcomes_cannot_fund_an_intraday_decision(self):
+        rows = [pred("A", 3, 1), pred("B", 3, -1),
+                dict(pred("A", 4, -1), decision_at=time(4, "15:00")),
+                dict(pred("B", 4, 1), decision_at=time(4, "15:00"))]
+        tape = [bar("A", 3, "close", 10), bar("B", 3, "close", 10),
+                dict(bar("A", 4, "open", 10), known_at=time(4,"16:00")),
+                bar("B", 4, "open", 10), bar("A", 5, "open", 12), bar("B", 5, "open", 9)]
+        for volume in (0,1000):
+            tape[2]["volume"] = volume
+            out = run(rows, tape)
+            self.assertIn("unconfirmed_execution_state", out["metrics"]["evaluation_issues"])
+            self.assertFalse(any(t["order_id"] for t in out["trace"] if t["decision_at"] == time(4,"15:00")))
+            self.assertEqual({t["asset"] for t in out["trace"] if t["status"] == "unconfirmed_execution_state"}, {"A","B"})
+
+    def test_held_unpublished_mark_cannot_resize_the_next_panel(self):
+        rows = [pred("A", 3, 1), pred("A", 4, 1), pred("B", 4, 1)]
+        tape = [bar("A", 3, "close", 10), bar("B", 3, "close", 10),
+                bar("A", 4, "open", 10),
+                dict(bar("A", 4, "close", 20), known_at=time(5, "19:00")),
+                bar("A", 5, "open", 10), bar("B", 5, "open", 10),
+                bar("A", 10, "close", 10), bar("B", 10, "close", 10)]
+        original = run(rows, tape)
+        tape[3]["price"] = 500
+        shocked = run(rows, tape)
+        get_orders = lambda r: [(t["asset"], t["target"], t["ordered_quantity"], t.get("filled_quantity"))
+                                for t in r["trace"] if t["order_id"] and t["decision_at"] == time(4,"21:00")]
+        self.assertTrue(get_orders(original))
+        self.assertEqual(get_orders(original), get_orders(shocked))
 
 if __name__ == "__main__":
     unittest.main()

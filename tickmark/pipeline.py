@@ -1,9 +1,11 @@
 """Ticket 001 orchestration. Evaluation reads compact replay inputs and saved OOF only."""
 import hashlib
+import math
+from importlib.metadata import version
 from pathlib import Path
 from time import perf_counter
 
-from . import attribution, data, evaluation, methods, replay, storage
+from . import account, attribution, data, evaluation, methods, replay, storage, study
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = storage.read(ROOT / "config" / "project.json")
@@ -42,7 +44,8 @@ def status():
         ) for role in ("calendar", "universe", "prices")}
     return {**out, "brief": CONFIG["brief"], "source_root": str(ROOT),
             "data_root": CONFIG["data_root"], "artifacts": str(VAR), "target": CONFIG["first_target"],
-            "real_training_started_by_status": False}
+            "real_training_started_by_status": False,
+            "registered_development": study.summary(VAR / "development")}
 
 
 def _bundle(scope, rows, tape):
@@ -61,19 +64,44 @@ def _bundle(scope, rows, tape):
     return folder.name
 
 
+def _protocol():
+    return {"target": CONFIG["first_target"], "features": list(data.FEATURES),
+            "methods": {name: methods.PARAMS[name] for name in methods.DEFAULT_PAIR},
+            "method_order": list(methods.DEFAULT_PAIR), "initial_cash": CONFIG["initial_cash_usd"],
+            "first_train_dates": CONFIG["first_train_dates"], "fold_dates": CONFIG["fold_dates"],
+            "costs": account.COST_SCENARIOS, "comparisons": ["A", "B", "equal", "learned"],
+            "primary_endpoint": study.PRIMARY, "fixed_weight_A": study.PLANNED_FIXED_WEIGHT,
+            "development_limit": CUTOFF, "versions": {n: version(n) for n in ("numpy", "scikit-learn")},
+            "code": _implementation("data", "labels", "methods", "evaluation", "account",
+                                    "replay", "attribution", "pipeline", "study")}
+
+
 def fit(scope_name, data_root, meter, *, block_size=32):
-    start = perf_counter()
+    if scope_name not in ("engineering", "development"):
+        raise ValueError("Unknown training scope")
     scope = VAR / scope_name
     pf = data.preflight(data_root, cutoff=CUTOFF)
     kind = "synthetic" if scope_name == "engineering" else "real"
     if not pf["ready"] or pf.get("kind") != kind:
         raise ValueError("Data preflight: " + str(pf))
-    cutoff = pf["cutoff"]
+    spec = {"delivery_id": pf["delivery_id"], "cutoff": pf["cutoff"], "protocol": _protocol()}
+    with study.track(scope, "fit", spec) as trial:
+        result = _fit(scope, kind, data_root, meter, block_size, spec)
+        ref = result["reference"]
+        trial.result = dict(ref)
+        ref["registered_fit"] = trial.key
+    storage.atomic_write(scope / "last_fit.json", ref)
+    return result
+
+
+def _fit(scope, kind, data_root, meter, block_size, spec):
+    start = perf_counter()
+    cutoff = spec["cutoff"]
     old_size = storage.tree_bytes(scope)
     rows, tape = data.prepare_t3(data_root, cutoff=cutoff, block_size=block_size)
     prepared = perf_counter()
-    if len({r["delivery_id"] for r in rows}) != 1:
-        raise ValueError("Multiple or missing delivery identities")
+    if {r["delivery_id"] for r in rows} != {spec["delivery_id"]}:
+        raise ValueError("Delivery changed after study registration")
     bundle_id = _bundle(scope, rows, tape)
     del tape
     stored = perf_counter()
@@ -85,9 +113,7 @@ def fit(scope_name, data_root, meter, *, block_size=32):
     )
     del rows
     run_id = Path(fit_result["run_dir"]).name
-    ref = {"scope": scope_name, "run_id": run_id, "execution_inputs": bundle_id, "kind": kind}
-    # Fitted folds survive an interruption during later evaluation.
-    storage.atomic_write(scope / "last_fit.json", ref)
+    ref = {"scope": scope.name, "run_id": run_id, "execution_inputs": bundle_id, "kind": kind}
     return {**fit_result, "reference": ref, "timing_s": {
         "read_and_prepare": round(prepared - start, 5),
         "publish_replay_inputs": round(stored - prepared, 5),
@@ -139,9 +165,28 @@ def _attach_traces(scope, cases, accounts):
             case["normal_cost_account_traces"] = traces.get(case["sample_id"], {})
 
 
-def evaluate(ref, meter, *, fixed_weight=0.5):
-    start = perf_counter()
+def evaluate(ref, meter, *, fixed_weight=study.PLANNED_FIXED_WEIGHT):
+    if (ref["scope"], ref["kind"]) not in (("engineering", "synthetic"), ("development", "real")):
+        raise ValueError("Invalid evaluation scope")
+    for key in ("run_id", "execution_inputs"):
+        if len(ref[key]) != 64 or any(c not in "0123456789abcdef" for c in ref[key]):
+            raise ValueError("Invalid local artifact identity")
+    if not math.isfinite(fixed_weight) or not 0 <= fixed_weight <= 1:
+        raise ValueError("Fixed weight must be within [0, 1]")
     scope = VAR / ref["scope"]
+    identity = {k: ref[k] for k in ("run_id", "scope", "kind", "execution_inputs")}
+    spec = {"fit_identity": identity, "registered_fit": ref.get("registered_fit"),
+            "fixed_weight": float(fixed_weight), "protocol_id": storage.digest(_protocol())}
+    with study.track(scope, "evaluation", spec, planned_fit=ref.get("registered_fit"), weight=fixed_weight) as trial:
+        result = _evaluate(ref, scope, meter, fixed_weight, trial)
+        trial.result = {"report": result["report"]}
+    result["study_totals"] = study.summary(scope)
+    storage.atomic_write(scope / "last_evaluation.json", result)
+    return result
+
+
+def _evaluate(ref, scope, meter, fixed_weight, trial):
+    start = perf_counter()
     folder = scope / "execution_inputs" / ref["execution_inputs"]
     manifest = storage.read(folder / "manifest.json")
     _verify_files(folder, manifest)
@@ -192,9 +237,11 @@ def evaluate(ref, meter, *, fixed_weight=0.5):
                     unavailable[f"{scenario}/{allocation}/{name}"] = metrics["evaluation_issues"]
         for etf in sorted({"SPY", "QQQ"} - available_assets):
             unavailable[f"{scenario}/unrestricted/{etf}"] = ["benchmark_tape_absent"]
-    spec = {**ref, "fixed_weight": fixed_weight, "initial_cash": CONFIG["initial_cash_usd"],
+    spec = {**ref, "study_evaluation_id": trial.key, "fixed_weight": fixed_weight, "initial_cash": CONFIG["initial_cash_usd"],
             "implementation": _implementation("pipeline", "evaluation", "replay", "account", "attribution", "methods")}
     report = {"identity": spec, "research_use": "engineering_fixture" if ref["kind"] == "synthetic" else "development_only",
+              "selection": {"classification": trial.classification, "primary_endpoint": study.PRIMARY,
+                            "independent_test_evidence": False, "automatic_model_adoption": False},
               "prediction": predictive, "accounts": outcomes, "changes_vs_A": attribution,
               "fixed_sector_budgets": sector_comparison, "accounts_unavailable": unavailable,
               "unavailable_passive_benchmarks": sorted({"SPY", "QQQ"} - available_assets),
@@ -208,9 +255,8 @@ def evaluate(ref, meter, *, fixed_weight=0.5):
     else:
         storage.atomic_write(path, report)
     receipt = {"reference": ref, "report": str(path), "common_rows": predictive["common_rows"],
-               "fit_count": 0, "new_replays": new_count, "fixed_weight": fixed_weight, "accounts_unavailable": unavailable,
+               "fit_count": 0, "study_classification": trial.classification, "new_replays": new_count, "fixed_weight": fixed_weight, "accounts_unavailable": unavailable,
                "timing_s": {"load_blend_score": round(scored-start, 5),
                             "accounts_and_attribution": round(perf_counter()-scored, 5)},
                "resources": meter.snapshot()}
-    storage.atomic_write(scope / "last_evaluation.json", receipt)
     return receipt

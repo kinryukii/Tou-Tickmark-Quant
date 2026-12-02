@@ -1,5 +1,4 @@
 """Versioned walk-forward fits and algorithm-independent OOF prediction fusion."""
-import bisect
 import hashlib
 import heapq
 import json
@@ -82,11 +81,13 @@ def _read_rows(path):
             yield json.loads(line)
 
 
-def _utc(value):
+def _utc(value, *, cutoff=False):
     stamp = datetime.fromisoformat(str(value))
-    if stamp.tzinfo is None and len(str(value)) > 10:
-        raise ValueError("Intraday timestamps need an explicit UTC offset")
-    return stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp.astimezone(timezone.utc)
+    if stamp.tzinfo is None:
+        if not cutoff or len(str(value)) != 10:
+            raise ValueError("Observation and availability timestamps need an explicit UTC offset")
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp.astimezone(timezone.utc)
 
 
 def _publish(directory, writer):
@@ -114,6 +115,7 @@ def _rows_and_manifest(rows, cutoff):
     fields = ("sample_id", "asset", "decision_at", "available_at", "end_at",
               "benchmark", "target", "unit")
     seen = set()
+    panel_keys = set()
     feature_count = None
     for raw in rows:
         meta = {field: raw[field] for field in fields}
@@ -122,17 +124,25 @@ def _rows_and_manifest(rows, cutoff):
             raise ValueError(f"Invalid or duplicate sample_id: {key!r}")
         seen.add(key)
         decision, earliest, end = (_utc(meta[k]) for k in ("decision_at", "available_at", "end_at"))
-        if not decision <= earliest <= end or end >= cutoff:
+        if not decision <= earliest <= end or end <= decision or end >= cutoff:
             raise ValueError(f"Temporal contract failed for {key}")
         for field, stamp in zip(("decision_at", "available_at", "end_at"), (decision, earliest, end)):
             meta[field] = stamp.isoformat()
-        maturity = _utc(raw.get("label_available_at") or raw["end_at"])
-        if maturity < end:
-            raise ValueError(f"Label availability precedes the target endpoint: {key}")
+        maturity = None
+        if meta["target"] in {"T1", "T2", "T3", "T3_INTRADAY", "T6", "T7"}:
+            panel_key = (meta["target"], meta["asset"], decision)
+            if panel_key in panel_keys:
+                raise ValueError(f"Duplicate object in one decision cross-section: {key}")
+            panel_keys.add(panel_key)
         if not meta["asset"] or not meta["benchmark"] or not meta["unit"]:
             raise ValueError(f"Incomplete identity for {key}")
         y = raw.get("y")
         if y is not None:
+            if not raw.get("label_available_at"):
+                raise ValueError(f"Observed target missing actual label availability: {key}")
+            maturity = _utc(raw["label_available_at"])
+            if maturity < end:
+                raise ValueError(f"Label availability precedes the target endpoint: {key}")
             y = float(y)
             if not math.isfinite(y):
                 raise ValueError(f"Non-finite label for {key}")
@@ -146,6 +156,12 @@ def _rows_and_manifest(rows, cutoff):
         features = None
         if source is not None and len(source):
             if all(v is not None and math.isfinite(float(v)) for v in source):
+                if not raw.get("features_available_at"):
+                    raise ValueError(f"Feature vector missing availability evidence: {key}")
+                feature_asof = _utc(raw["features_available_at"])
+                if feature_asof > decision:
+                    raise ValueError(f"Features published after the decision: {key}")
+                meta["features_available_at"] = feature_asof.isoformat()
                 features = tuple(float(v) for v in source)
                 if feature_count not in (None, len(features)):
                     raise ValueError("Inconsistent feature dimension")
@@ -194,8 +210,8 @@ def run_methods(rows, store, *, data_version, cutoff=HARD_CUTOFF, min_train_date
 
     if min_train_dates < 1 or fold_dates < 1 or not data_version or not methods:
         raise ValueError("Missing version, methods, or positive fold sizes")
-    cutoff_dt = _utc(cutoff)
-    if cutoff_dt > _utc(HARD_CUTOFF):
+    cutoff_dt = _utc(cutoff, cutoff=True)
+    if cutoff_dt > _utc(HARD_CUTOFF, cutoff=True):
         raise ValueError("Development cutoff extends into the protected window")
     indexed, content_id = _rows_and_manifest(rows, cutoff_dt)
     first = indexed[0][2]
@@ -224,7 +240,7 @@ def run_methods(rows, store, *, data_version, cutoff=HARD_CUTOFF, min_train_date
     sample_manifest = _get(samples / "manifest.json")
     if sample_manifest != {**dataset, "sha256": _file_hash(samples / "evaluation_inputs.jsonl")}:
         raise ValueError("Shared evaluation input integrity failed")
-    plan = {"schema": 1, "dataset": samples.name, "min_train_dates": min_train_dates,
+    plan = {"schema": 2, "method_params": PARAMS, "dataset": samples.name, "min_train_dates": min_train_dates,
             "fold_dates": fold_dates, "fold_count": len(units), "sklearn": sklearn.__version__,
             "numpy": np.__version__, "implementation": _file_hash(Path(__file__))}
     run = store / "runs" / _hash(plan)
@@ -238,7 +254,26 @@ def run_methods(rows, store, *, data_version, cutoff=HARD_CUTOFF, min_train_date
     # The maturity-sorted prefix is the only region allowed into fitting.
     mature = sorted((end, i) for i, (_, end, meta, feats) in enumerate(indexed)
                     if feats is not None and not meta["missing_reason"] and meta["y"] is not None)
-    ends = [entry[0] for entry in mature]
+    # Evidence for each expanding prefix is accumulated once, independently of the number of methods.
+    subset_hash = hashlib.sha256()
+    train_days, fold_history = set(), []
+    prefix = 0
+    latest_decision = latest_feature = None
+    for indices in units:
+        start = indexed[indices[0]][0]
+        while prefix < len(mature) and mature[prefix][0] < start:
+            _, i = mature[prefix]
+            decision, _, meta, _ = indexed[i]
+            train_days.add(decision.date())
+            latest_decision = max(decision, latest_decision) if latest_decision else decision
+            latest_feature = max(latest_feature or "", meta["features_available_at"])
+            subset_hash.update(_encode(meta["sample_id"]) + b"\n")
+            prefix += 1
+        fold_history.append({"train_rows": prefix, "train_dates": len(train_days),
+                             "training_sample_ids_sha256": subset_hash.hexdigest(),
+                             "training_features_available_through": latest_feature,
+                             "train_decisions_through": latest_decision.isoformat() if latest_decision else None,
+                             "training_labels_mature_through": mature[prefix - 1][0].isoformat() if prefix else None})
     fit_count = reused = 0
     representative_folds = {}
     for name in methods:
@@ -251,10 +286,9 @@ def run_methods(rows, store, *, data_version, cutoff=HARD_CUTOFF, min_train_date
                     representative_folds.setdefault(name, fold)
                 reused += 1
                 continue
-            end_idx = bisect.bisect_left(ends, start)
-            train = [i for _, i in mature[:end_idx]] if fold else []
-            eligible_dates = len({indexed[i][0].date() for i in train})
-            fitted = bool(fold and len(train) >= 2 and eligible_dates >= min_train_dates)
+            history = fold_history[fold]
+            train = [i for _, i in mature[:history["train_rows"]]]
+            fitted = bool(fold and len(train) >= 2 and history["train_dates"] >= min_train_dates)
             if fitted:
                 representative_folds.setdefault(name, fold)
             t0 = time.perf_counter()
@@ -296,14 +330,12 @@ def run_methods(rows, store, *, data_version, cutoff=HARD_CUTOFF, min_train_date
                 _write_rows(pred_path, predictions())
                 _put(staging / "receipt.json", {
                     "status": "complete", "run": run.name, "method": name, "fold": fold,
-                    "params": PARAMS[name], "train_rows": len(train), "fit_count": int(fitted),
+                    "params": PARAMS[name], **history, "fit_count": int(fitted),
                     "threads": 1, "representative_fold": representative_folds.get(name) == fold,
                     "fit_seconds": round(fit_seconds, 8), "inference_seconds": round(predict_seconds, 8),
                     "job_before": before,
                     "job_after": resource_snapshot() if resource_snapshot is not None else None,
-                    "validation_start": start.isoformat(), "training_labels_mature_through":
-                        max((indexed[i][1] for i in train), default=start).isoformat() if train else None,
-                    "train_decisions_through": max((indexed[i][0] for i in train)).isoformat() if train else None,
+                    "validation_start": start.isoformat(),
                     "prediction_count": len(indices), "predictions_sha256": _file_hash(pred_path),
                     "model_sha256": _file_hash(staging / "model.joblib") if fitted else None,
                     "seconds": round(time.perf_counter() - t0, 6)})
@@ -328,6 +360,13 @@ def _read_fold(directory, run_id, method, fold, *, check_model=False):
     if (receipt["status"], receipt["run"], receipt["method"], receipt["fold"]) != (
             "complete", run_id, method, fold):
         raise ValueError(f"Invalid training receipt: {directory}")
+    if receipt["fit_count"]:
+        start = _utc(receipt["validation_start"])
+        if (_utc(receipt["training_labels_mature_through"]) >= start or
+                _utc(receipt["train_decisions_through"]) >= start or
+                ("training_features_available_through" in receipt and
+                 _utc(receipt["training_features_available_through"]) > _utc(receipt["train_decisions_through"]))):
+            raise ValueError(f"Training clocks are incompatible with the evaluation fold: {directory}")
     if _file_hash(directory / "predictions.jsonl") != receipt["predictions_sha256"]:
         raise ValueError(f"Prediction checksum failed: {directory}")
     if check_model and receipt["model_sha256"] and _file_hash(directory / "model.joblib") != receipt["model_sha256"]:
@@ -353,7 +392,14 @@ def iter_evaluation_folds(run_dir, *, fixed_weight=0.5, methods=DEFAULT_PAIR, se
     metadata = iter(_read_rows(shared))
     total = 0
     weighted_history = []
+    # Each mature decision date contributes one mean squared error to the blend objective.
+    # Recompute a day's contribution when additional labels for that date arrive.
+    by_decision_date = {}
+    informative_dates = set()
+    minimum_dates = max(2, plan["fold_dates"])
     numerator = denominator = 0.0
+    mature_oof_rows = 0
+    mature_through = None
     aligned_fields = ("asset", "decision_at", "available_at", "end_at", "benchmark", "target", "unit")
     for fold in range(plan["fold_count"]):
         result = {name: [] for name in ("A", "B", "equal", "learned")}
@@ -370,12 +416,25 @@ def iter_evaluation_folds(run_dir, *, fixed_weight=0.5, methods=DEFAULT_PAIR, se
         paired_ready = all(ready)
         fold_start = _utc(receipts[0]["validation_start"])
         while weighted_history and weighted_history[0][0] < fold_start:
-            _, _, cross, square = heapq.heappop(weighted_history)
-            numerator += cross
-            denominator += square
-        learned = min(1.0, max(0.0, numerator / denominator)) if denominator > 0 else 0.5
+            mature_through, _, day, cross, square = heapq.heappop(weighted_history)
+            mature_oof_rows += 1
+            count, sum_cross, sum_square = by_decision_date.get(day, (0, 0.0, 0.0))
+            old_cross = sum_cross / count if count else 0.0
+            old_square = sum_square / count if count else 0.0
+            count, sum_cross, sum_square = count + 1, sum_cross + cross, sum_square + square
+            by_decision_date[day] = (count, sum_cross, sum_square)
+            numerator += sum_cross / count - old_cross
+            denominator += sum_square / count - old_square
+            if sum_square > 0:
+                informative_dates.add(day)
+        learn = len(informative_dates) >= minimum_dates and denominator > 0
+        learned = min(1.0, max(0.0, numerator / denominator)) if learn else 0.5
         weight_record = {"fold": fold, "start": fold_start.isoformat(), "weight_a": learned,
-                         "fallback_equal": denominator == 0, "model_ready": paired_ready,
+                         "fallback_equal": not learn, "model_ready": paired_ready,
+                         "mature_oof_dates": len(by_decision_date), "informative_oof_dates": len(informative_dates),
+                         "minimum_oof_dates": minimum_dates, "loss_weighting": "equal_decision_dates",
+                         "mature_oof_rows": mature_oof_rows,
+                         "mature_oof_through": mature_through.isoformat() if mature_through else None,
                          "base_methods_ready": dict(zip(("A", "B"), ready))}
         count = 0
         for a, b in zip(*predictions, strict=True):
@@ -393,7 +452,7 @@ def iter_evaluation_folds(run_dir, *, fixed_weight=0.5, methods=DEFAULT_PAIR, se
             if paired and meta["y"] is not None:
                 d = pa - pb
                 heapq.heappush(weighted_history, (_utc(meta["label_available_at"]), key,
-                                                      d * (meta["y"] - pb), d * d))
+                                                      _utc(meta["decision_at"]).date(), d * (meta["y"] - pb), d * d))
             for name, weight in (("equal", fixed_weight), ("learned", learned)):
                 if paired:
                     prediction = weight * pa + (1 - weight) * pb

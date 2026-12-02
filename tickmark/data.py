@@ -34,7 +34,11 @@ def _day(value):
 
 
 def _stamp(value):
-    return timestamp(value).isoformat(timespec="seconds")
+    raw = value if isinstance(value, str) else value.isoformat()
+    fraction = re.search(r"\d{2}:\d{2}:\d{2}[.,]\d{6}(\d+)", raw)
+    if fraction and any(digit != "0" for digit in fraction.group(1)):
+        raise ValueError("timestamp precision finer than one microsecond")
+    return timestamp(raw).isoformat()
 
 
 def _flag(value):
@@ -102,6 +106,11 @@ def _manifest(root, cutoff):
     return manifest, parts, limit
 
 
+def _delivery_id(manifest):
+    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def preflight(root, *, cutoff=HARD_STOP):
     """Inspect manifests and file metadata only. Row validation belongs to build_t3."""
     cutoff = _day(cutoff)
@@ -121,13 +130,13 @@ def preflight(root, *, cutoff=HARD_STOP):
         report["missing"] = [str(error)]
         return report
     report.update(ready=True, status="manifest_ready", kind=m["kind"], cutoff=limit,
-                  partitions=len(parts), version=m["version"])
+                  partitions=len(parts), version=m["version"], delivery_id=_delivery_id(m))
     return report
 
 
 COLUMNS = {
     "calendar": "session open_at close_at decision_at",
-    "universe": "asset valid_from valid_to published_at rank sector benchmark trade_eligible currency source native_quarter",
+    "universe": "asset membership_id valid_from valid_to published_at rank sector benchmark trade_eligible currency source native_quarter native_release_at",
     "prices": "asset session published_at price_source open close volume open_volume tri_open tri_close currency price_basis action_source split_ratio dividend_per_share ex_at pay_at dividend_category withholding_rate settle_at native_quarter",
     "native_daily": "quarter cusip date open close volume price_basis source",
     "native_roster": "quarter cusip start end rank public_date",
@@ -204,6 +213,12 @@ def _load(root, cutoff):
             raise ValueError("invalid US/USD membership or benchmark")
         if r.get("native_quarter"):
             n = rosters[(r["native_quarter"], a)]
+            pub_day = _day(str(n["public_date"])[:10])
+            if pub_day >= start:
+                release = _stamp(r["native_release_at"]) if r.get("native_release_at") else None
+                if (not release or release[:10] != pub_day or start not in sessions or
+                        release >= sessions[start][0] or release > r["published_at"]):
+                    raise ValueError("same-day 13F activation requires a verified release before the session open")
             if (int(n["rank"]) != r["rank"] or str(n["start"])[:10] > start
                     or str(n["end"])[:10] < end or str(n["public_date"])[:10] > r["published_at"][:10]):
                 raise ValueError("native 13F membership mismatch")
@@ -274,17 +289,19 @@ def _load(root, cutoff):
     for asset, d in sorted(prices):
         versions = prices[asset, d]
         earlier = prices.get((asset, previous.get(d)))
-        if any(r.get("tri_open") in (None, "") for r in versions):
-            r = versions[0]
-            if len(versions) != 1 or not r.get("price_source") or r["published_at"] > sessions[d][2]:
+        for revision, r in enumerate(versions):
+            if r.get("tri_open") not in (None, ""):
+                continue
+            if revision or not r.get("price_source") or r["published_at"] > sessions[d][2]:
                 raise ValueError("PIT total-return anchor required for missing source, late or revised bar: " + asset + "/" + d)
             if asset not in seen_assets:
                 r["tri_open"] = r["open"]
             else:
-                if (not earlier or len(earlier) != 1 or earlier[0].get("price_source") != r["price_source"]
-                        or earlier[0]["published_at"] > sessions[previous[d]][2]):
+                prior_known = [p for p in earlier or () if p["published_at"] <= r["published_at"]]
+                if (len(prior_known) != 1 or prior_known[0].get("price_source") != r["price_source"]
+                        or prior_known[0]["published_at"] > sessions[previous[d]][2]):
                     raise ValueError("explicit comparable TRI anchor required after gap, revision or source change: " + asset + "/" + d)
-                prior = earlier[0]
+                prior = prior_known[0]
                 r["tri_open"] = positive(prior["tri_close"] * r["split_ratio"] *
                                          (r["open"] + r["dividend_per_share"]) / prior["close"])
             r["tri_close"] = positive(r["tri_open"] * r["close"] / r["open"])
@@ -319,8 +336,11 @@ def _initial(prices, asset, d):
 def _features(prices, a, b, days, i, clock):
     if i < 60:
         raise LookupError("insufficient 60-session history")
+    input_releases = []
     def bar(asset, lag):
-        return _asof(prices, asset, days[i - lag], clock)
+        row = _asof(prices, asset, days[i - lag], clock)
+        input_releases.append(row["published_at"])
+        return row
     own = [bar(a, lag) for lag in range(21)]
     current = own[0]
     history = [total_return(bar(a, n)["tri_close"], current["tri_close"]) for n in (1, 5, 20, 60)]
@@ -334,18 +354,29 @@ def _features(prices, a, b, days, i, clock):
         raise LookupError("zero historical dollar-volume denominator")
     extra = (history[1] - peer_5, statistics.pstdev(daily_returns),
              turnover[0] / previous_mean - 1, total_return(own[1]["tri_close"], current["tri_open"]))
-    return history + list(extra), history[2] - peer_20
+    return history + list(extra), history[2] - peer_20, max(input_releases)
 
 
 def _membership(records, session, clock):
-    known = [r for r in records if r["valid_from"] <= session <= r["valid_to"] and
-             r["published_at"] <= clock]
-    if not known:
+    # Resolve revisions before checking effective dates. Otherwise shortening the
+    # interval can resurrect its earlier, superseded membership after the new end.
+    versions = {}
+    for r in records:
+        if r["published_at"] > clock:
+            continue
+        key = r.get("membership_id") or r["valid_from"]
+        old = versions.get(key)
+        if old is not None and old["published_at"] == r["published_at"]:
+            raise ValueError("conflicting PIT classifications at identical release instant")
+        if old is None or old["published_at"] < r["published_at"]:
+            versions[key] = r
+    active = [r for r in versions.values() if r["valid_from"] <= session <= r["valid_to"]]
+    if not active:
         return None
-    known.sort(key=lambda r: r["published_at"])
-    if len(known) > 1 and known[-2]["published_at"] == known[-1]["published_at"]:
-        raise ValueError("conflicting PIT classifications at identical release instant")
-    return known[-1]
+    active.sort(key=lambda r: (r["valid_from"], r["published_at"]))
+    if len(active) > 1 and all(active[-1][k] == active[-2][k] for k in ("valid_from", "published_at")):
+        raise ValueError("ambiguous effective classification")
+    return active[-1]
 
 
 def iter_t3(root, *, cutoff=HARD_STOP, block_size=32):
@@ -363,7 +394,7 @@ def _iter_loaded(loaded, block_size):
     end = m.get("last_decision")
     if end and end < limit and (end not in sessions or len(days) < 6 or end > days[-6]):
         raise ValueError("calendar does not cover the frozen final decision and its five-session horizon")
-    digest = hashlib.sha256(json.dumps(m, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    digest = _delivery_id(m)
     for chunk in range(0, len(days) - 5, block_size):
         for i in range(chunk, min(chunk + block_size, len(days) - 5)):
             day = days[i]
@@ -386,9 +417,10 @@ def _iter_loaded(loaded, block_size):
                            y=None, own_return=None, benchmark_return=None, baseline=None,
                            market="US", sector=record["sector"], trade_eligible=record["trade_eligible"],
                            rank=record["rank"], label_available_at=None, execution_price=None, mark_price=None, delivery_id=digest,
-                           feature_version="t3-eod-v1")
+                           features_available_at=None, feature_version="t3-eod-v1.1")
                 try:
-                    row["features"], row["baseline"] = _features(prices, a, b, days, i, clock)
+                    row["features"], row["baseline"], last_input = _features(prices, a, b, days, i, clock)
+                    row["features_available_at"] = max(last_input, record["published_at"])
                 except LookupError as exc:
                     feature_error = str(exc)
                 try:

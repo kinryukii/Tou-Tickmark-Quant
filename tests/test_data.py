@@ -22,11 +22,11 @@ class DataContractTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def changed(self, role, transform):
+    def changed(self, role, transform, source=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name) / "delivery"
-        shutil.copytree(self.base, root)
+        shutil.copytree(source or self.base, root)
         manifest = json.loads((root / data.MANIFEST).read_text())
         part = next(p for p in manifest["partitions"] if p["role"] == role)
         where = root / part["path"]
@@ -128,6 +128,7 @@ class DataContractTests(unittest.TestCase):
                 if role == "universe":
                     for r in rows:
                         r["native_quarter"] = "SYN"
+                        r["native_release_at"] = r["published_at"]
                         native_members.append(dict(quarter="SYN", cusip=r["asset"], start=r["valid_from"],
                                                    end=r["valid_to"], rank=r["rank"], public_date=r["valid_from"]))
                 if role == "prices":
@@ -259,3 +260,126 @@ class DataContractTests(unittest.TestCase):
             return rows
         with self.assertRaisesRegex(ValueError, "withholding must equal"):
             data.build_t3(self.changed("prices", invalid_tax))
+
+    def test_daily_decision_prefix_survives_future_perturbations(self):
+        cut = self.rows[40 * 8]["decision_at"]
+        future_day = self.rows[43 * 8]["decision_at"][:10]
+        late = cut.replace("+00:00", ".000001+00:00")
+        a = self.rows[0]["asset"]
+
+        def price_changes(rows):
+            revised = dict(next(r for r in rows if r["asset"] == a and r["session"] == cut[:10]))
+            revised.update(published_at=late, close=str(float(revised["close"]) * 1.02),
+                           tri_close=str(float(revised["tri_close"]) * 1.02))
+            for r in rows:
+                if r["asset"] == a and r["session"] >= future_day:
+                    for key in ("open", "close", "tri_open", "tri_close"):
+                        r[key] = str(1.18 * float(r[key]))
+            return rows + [revised]
+
+        def membership_changes(rows):
+            old = next(r for r in rows if r["asset"] == a)
+            altered = dict(old, published_at=late, sector="Industrials", benchmark="SYN_OTHER",
+                           rank=9, trade_eligible="false")
+            withdrawn = dict(rows[1], published_at=late, valid_to=cut[:10])
+            new = dict(old, asset="FUTURE-ADDITION", published_at=late)
+            return rows + [altered, withdrawn, new]
+
+        changed = self.changed("prices", price_changes)
+        changed = self.changed("universe", membership_changes, changed)
+        rows, tape = data.prepare_t3(changed)
+        def prefix(items):
+            fields = ("asset", "decision_at", "available_at", "features", "features_available_at",
+                      "baseline", "benchmark", "trade_eligible", "rank", "sector", "missing_reason")
+            return {r["sample_id"]: [r[k] for k in fields] for r in items if r["decision_at"] <= cut}
+        self.assertEqual(len(prefix(rows)), 328)
+        self.assertEqual(prefix(self.rows), prefix(rows))
+        by_id = {r["sample_id"]: r for r in rows}
+        self.assertTrue(any(abs(r["y"] - by_id[r["sample_id"]]["y"]) > .05
+                            for r in self.rows if r["decision_at"] <= cut))
+        next_clock = self.rows[41 * 8]["decision_at"]
+        later = {r["asset"]: r for r in rows if r["decision_at"] == next_clock}
+        self.assertIn("FUTURE-ADDITION", later)
+        self.assertNotIn(self.rows[1]["asset"], later)
+        self.assertFalse(later[a]["trade_eligible"])
+        self.assertEqual(later[a]["benchmark"], "SYN_OTHER")
+        self.assertTrue(all(r["features_available_at"] <= r["decision_at"] for r in rows
+                            if r["features_available_at"]))
+        self.assertEqual({r["delivery_id"] for r in rows}, {data.preflight(changed)["delivery_id"]})
+        original = self.rows[40 * 8]
+        candidate = by_id[original["sample_id"]]
+        events = {(e["at"], e["kind"]): e for e in tape if e["asset"] == a}
+        buy = events[candidate["available_at"], "open"]
+        mark = events[candidate["end_at"], "close"]
+        self.assertLess(cut, buy["at"])
+        self.assertEqual(buy["price"], candidate["execution_price"])
+        self.assertEqual(mark["price"], candidate["mark_price"])
+        self.assertGreater(buy["known_at"], buy["at"])
+        self.assertLessEqual(mark["known_at"], candidate["label_available_at"])
+
+    def test_later_anchored_revision_preserves_earlier_derived_tri(self):
+        sample = self.rows[32 * 8]
+        cutoff = sample["decision_at"]
+        asset = sample["asset"]
+        def raw_with_revision(rows):
+            original = next(r for r in rows if r["asset"] == asset and
+                            r["session"] == self.rows[29 * 8]["decision_at"][:10])
+            anchor = dict(original, published_at=cutoff.replace("+00:00", ".000001+00:00"))
+            for r in rows:
+                if r["asset"] == asset:
+                    r.update(tri_open="", tri_close="", price_source="single PIT feed")
+            anchor["price_source"] = "single PIT feed"
+            return rows + [anchor]
+        changed = data.build_t3(self.changed("prices", raw_with_revision))
+        left = [r for r in self.rows if r["decision_at"] <= cutoff]
+        right = [r for r in changed if r["decision_at"] <= cutoff]
+        self.assertEqual([r["sample_id"] for r in left], [r["sample_id"] for r in right])
+        for old, new in zip(left, right):
+            self.assertEqual(old["features_available_at"], new["features_available_at"])
+            for x, y in zip(old["features"], new["features"]):
+                self.assertAlmostEqual(x, y, places=12)
+        with self.assertRaisesRegex(ValueError, "precision"):
+            data._stamp("2024-03-01T21:05:00.000000001+00:00")
+
+    def test_minute_pit_prefix_and_source_boundary(self):
+        from datetime import datetime, timedelta
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from tickmark.minutes import read_minutes
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "syncster" / "year=2024" / "2023Q4" / "ABC.parquet"
+            path.parent.mkdir(parents=True)
+            start = datetime.fromisoformat("2024-01-02T14:30:00+00:00")
+            def at(m):
+                return start + timedelta(minutes=m)
+            def quote(m, close=10):
+                return dict(ts=at(m), session="2024-01-02", cusip="ABC", quarter="2023Q4",
+                            source="fixture", open=10., high=11., low=9., close=float(close), volume=100)
+            args = dict(source="syncster", quarter="2023Q4", asset="ABC", start=at(0).isoformat(), end=at(6).isoformat(),
+                        sessions={"2024-01-02": {"open_at": at(0).isoformat(), "close_at": at(6).isoformat()}},
+                        bar_label="start", clock_evidence="synthetic venue clock",
+                        vintage_evidence="synthetic immutable feed", publication_delay_seconds=2,
+                        as_of=(at(3) + timedelta(seconds=1)).isoformat())
+            prices = [quote(0), quote(3), quote(4)]
+            pq.write_table(pa.Table.from_pylist(prices), path)
+            past = list(read_minutes(root, **args))
+            self.assertEqual([r["status"] for r in past], ["observed", "missing"])
+            prices[-1]["close"] = -999
+            pq.write_table(pa.Table.from_pylist(prices), path)
+            notice = (at(1).isoformat(), at(2).isoformat(), "late notice", at(5).isoformat())
+            self.assertEqual(past, list(read_minutes(root, **args, halt_intervals=[notice])))
+            self.assertTrue(all(r["published_at"] is None or r["published_at"] <= args["as_of"] for r in past))
+            with self.assertRaisesRegex(ValueError, "verified vintage"):
+                list(read_minutes(root, **{**args, "vintage_evidence": None}))
+            mixed = dict(prices[-1], ts=datetime.fromisoformat("2025-01-02T14:30:00+00:00"))
+            pq.write_table(pa.Table.from_pylist([prices[0], mixed]), path)
+            with patch("pyarrow.dataset.ParquetFileFormat") as reader:
+                with self.assertRaisesRegex(ValueError, "mixed-boundary"):
+                    list(read_minutes(root, **args, cutoff="2025-01-01"))
+                reader.return_value.make_fragment.assert_not_called()
+            pq.write_table(pa.Table.from_pylist([prices[0]]), path, write_statistics=False)
+            with patch("pyarrow.dataset.ParquetFileFormat") as reader:
+                with self.assertRaisesRegex(ValueError, "timestamp statistics"):
+                    list(read_minutes(root, **args))
+                reader.return_value.make_fragment.assert_not_called()

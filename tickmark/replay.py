@@ -61,6 +61,8 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
                                         eligible=eligible, sector=meta.get("sector"), earliest=earliest,
                                         missing_reason=row.get("missing_reason") or ""))
         ends.append(end)
+    if seen != set(sample_meta):
+        raise ValueError("prediction and frozen sample metadata coverage differ")
     if not decisions:
         raise ValueError("no non-warmup evaluation folds available")
     start, stop = min(decisions), max(ends)
@@ -72,7 +74,9 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
     for bar in tape:
         at = _utc(bar["at"])
         if at <= stop and bar.get("price") is not None and bar["currency"] == "USD" and bar["price_basis"] == "as_traded":
-            known = _utc(bar.get("known_at") or bar["at"])
+            if not bar.get("known_at"):
+                raise ValueError("quoted observations require an explicit known_at")
+            known = _utc(bar["known_at"])
             if known < at:
                 raise ValueError("quote publication precedes its observation")
             if known <= stop:
@@ -155,6 +159,7 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
     max_weight = ZERO
     stamped_events = []
     passive_started = False
+    execution_confirmed_at = start
     scheduled = defaultdict(list)
     intended_orders = fills = 0
     slip_rate, fee_rate = (number(costs[k]) / BPS for k in ("slippage_bps", "fee_bps"))
@@ -195,14 +200,16 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
         release()
         current_bars = bars[at]
         for asset, ratio, dividend, pay, bar in split[at]:
+            owns_asset = ledger.positions.get(asset, ZERO) != ZERO
             if ratio != ONE:
-                apply("split", asset=asset, ratio=str(ratio))
+                if owns_asset:
+                    apply("split", asset=asset, ratio=str(ratio))
                 if asset in marks:
                     marks[asset] /= ratio
                 intent = active.get(asset)
                 if intent and intent.get("quantity") is not None:
                     intent["quantity"] *= ratio
-            if dividend:
+            if dividend and owns_asset:
                 category = bar.get("dividend_category")
                 tax_fields = {"category": category}
                 if category != "us_ordinary_treaty":
@@ -221,8 +228,14 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
             if bar["kind"] == "open":
                 opened[bar["asset"]] = bar
 
-        # Process a confirmed decision only after its market observations are timestamped.
-        if at in decisions and (not passive or not passive_started):
+        # The historical ledger records fills at the economic window. A strategy may use their effect
+        # on positions and cash only when that window's execution evidence is available.
+        decision_due = at in decisions and (not passive or not passive_started)
+        if decision_due and at < execution_confirmed_at:
+            active = {}
+            for row in decisions[at]:
+                note(row, "unconfirmed_execution_state", confirmed_at=execution_confirmed_at.isoformat())
+        if decision_due and at >= execution_confirmed_at:
             while pub_index < len(publications) and publications[pub_index][0] <= at:
                 _, observed, asset, value = publications[pub_index]
                 if asset not in published or observed >= published[asset][0]:
@@ -289,6 +302,9 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
             intent = active.get(asset)
             if not intent or intent["closed"] or at < intent["earliest"]:
                 continue
+            if at < execution_confirmed_at:
+                note(intent, "unconfirmed_execution_state", confirmed_at=execution_confirmed_at.isoformat())
+                continue
             intent["seen_open"] = True
             reference = marks[asset]
             delta = intent["quantity"] - ledger.positions.get(asset, ZERO)
@@ -297,14 +313,11 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
                 note(intent, "target_unchanged")
             else:
                 executions.append((delta > ZERO, asset, intent, bar))
+        # Opening-window capacity is an outcome. Reserve cash and commit every order before matching any of them.
+        submitted = []
         for is_buy, asset, intent, bar in sorted(executions, key=lambda x: (x[0], x[1])):
             reference = marks[asset]
             limit = reference * (ONE + slip_rate if is_buy else ONE - slip_rate)
-            volume = bar.get("volume")
-            if volume is None:
-                missing_volume += 1
-                note(intent, "missing_execution_volume")
-                continue
             quantity_before = ledger.positions.get(asset, ZERO)
             order = ledger.order_for_target(next_id("order"), asset, intent["quantity"], limit,
                                             fee_bps=costs["fee_bps"])
@@ -312,9 +325,21 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
                 note(intent, "funding_or_lot_limit")
                 continue
             record(order)
+            submitted.append((is_buy, asset, intent, bar, reference, order, quantity_before))
+        for is_buy, asset, intent, bar, reference, order, quantity_before in submitted:
+            # A separately timed execution report can establish earlier availability than the daily tape.
+            report_at = _utc(bar.get("fill_report_at") or bar["known_at"])
+            if report_at < at:
+                raise ValueError("execution report precedes its opening window")
+            execution_confirmed_at = max(execution_confirmed_at, report_at)
             oid = order["id"]
-            fill = ledger.simulate_fill(next_id("fill"), oid, reference, volume, at.year,
-                                        window_id=at.isoformat(), **costs)
+            volume = bar.get("volume")
+            fill = None
+            if volume is None:
+                missing_volume += 1
+            else:
+                fill = ledger.simulate_fill(next_id("fill"), oid, reference, volume, at.year,
+                                            window_id=at.isoformat(), **costs)
             link = dict(order_id=oid, ordered_quantity=float(order["quantity"]), side=order["side"])
             if fill:
                 fills += 1
@@ -329,13 +354,16 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
                     due[_utc(bar["settle_at"])].append(("settle", {"fill_id": fill["id"]}))
             remaining = ledger.orders[oid].open_quantity
             if remaining:
-                capacity_gap += remaining * reference
+                if volume is not None:
+                    capacity_gap += remaining * reference
                 apply("cancel_request", order_id=oid)
                 apply("cancel_confirm", order_id=oid, final_filled=str(ledger.orders[oid].filled))
             intent["closed"] = ledger.positions.get(asset, ZERO) == intent["quantity"]
             missed = abs(intent["quantity"] - quantity_before) - D(order["quantity"])
-            link.update(capacity_gap_quantity=float(remaining), funding_or_rounding_gap_quantity=float(missed))
-            note(intent, "filled" if intent["closed"] else ("partial" if fill else "unfilled"), **link)
+            link.update(capacity_gap_quantity=float(remaining) if volume is not None else None,
+                        funding_or_rounding_gap_quantity=float(missed))
+            status = "filled" if intent["closed"] else ("partial" if fill else "unfilled")
+            note(intent, "missing_execution_volume" if volume is None else status, **link)
         release()
         snap = ledger.snapshot(marks)
         nav = snap["nav_after_tax"]
@@ -361,6 +389,8 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
     daily = {p["at"][:10]: p for p in curve}.values()
     cash_weights = [p["available_cash"] / p["nav_after_tax"] for p in daily if p["nav_after_tax"] > 0]
     issues = []
+    if reasons["unconfirmed_execution_state"]:
+        issues.append("unconfirmed_execution_state")
     if reasons["missing_decision_reference"]:
         issues.append("missing_decision_reference")
     if reasons["missing_scheduled_open"] or reasons["no_execution_quote"]:

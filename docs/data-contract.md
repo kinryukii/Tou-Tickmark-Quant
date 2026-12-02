@@ -38,7 +38,7 @@ python -B -m tickmark.data freeze 'D:\Tou Tickmark Quant-DATA' --first-decision 
 | 表 | 每行及字段 | 口径 |
 |---|---|---|
 | calendar | session, open_at, close_at, decision_at | 一个实际美股交易日。首版收盘后 5 分钟决定。节假日和短市按当期日历。 |
-| universe | asset, valid_from, valid_to, published_at, rank, sector, benchmark, trade_eligible, currency, source | 一条当时有效的股票池和行业版本。asset 是永久标识，以 CUSIP 对接现有名单。valid_to 包含当日。每个时点使用决策前已发布、当日有效的最新版本。历史行业或成员资格调整另留版本。训练池保留全部合格行，交易池用布尔标志，不由未来收益决定。USD 资产适用。 |
+| universe | asset, valid_from, valid_to, published_at, rank, sector, benchmark, trade_eligible, currency, source | 一条当时有效的股票池和行业版本。asset 是永久标识，以 CUSIP 对接现有名单。valid_to 包含当日。每个时点使用截至决策时已发布、当日有效的最新版本。历史行业或成员资格调整另留版本。同一资格事件可用稳定 membership_id 标识，默认按证券与 valid_from 分版；先解出当时已发布的修订，再判断有效期。原生 13F 若在发布日期当天开盘生效，需给出可核对的 native_release_at。训练池保留全部合格行，交易池用布尔标志，不由未来收益决定。USD 资产适用。 |
 | prices | asset, session, published_at, open, close, volume, tri_open, tri_close, price_basis, currency, action_source | 每证券/交易日/版本。个股、历史行业的收益基准及计划用作账户对照的 SPY、QQQ 分别交付。open 与 close 是同口径真实未复权价格，price_basis 固定为 as_traded。volume 为当日实际股数。tri_open、tri_close 为可比尺度的税前总收益水平。两者可同时留空，提供下面的可推导条件。published_at 是该版本完整日线历史可得时刻。 |
 | prices 的账户字段 | split_ratio, dividend_per_share, ex_at, pay_at, dividend_category, withholding_rate, settle_at, open_volume | 每旧股对应 split_ratio 新股。dividend_per_share 表示每拆股后股的现金分配。权益在除权日开盘确认，支付时才可用。分配非零必须有种类、适用税率（0–1）与支付时刻。无事件可用 1、0 及空时钟。settle_at 是成交款可用时刻。open_volume 是约定的开盘执行窗口内确有证据的成交量，无法证明时留空。 |
 | 原生可选连接 | universe.native_quarter；prices.native_quarter | 前者按季度与 CUSIP 从 native_roster 核对排名和生效日期。后者按季度/CUSIP/交易日从 native_daily 导入未复权 OHLCV 中的 open、close、volume。补充行提供 PIT、基准、总收益和企业行动等字段。可对有原生依据和无原生依据的行分别填此键。 |
@@ -66,4 +66,4 @@ rows = read_minutes(minute_root, source="syncster", quarter="2024Q4", asset=cusi
                     cutoff=development_cutoff, block_size=2048)
 ```
 
-`bounded_calendar` 以 session 为键，值包含 open_at 和 close_at。`start` 与 `end` 是整分钟对齐的半开区间。物理交易年、Parquet 行组时钟和指定会话控制读取范围，投影 OHLCV、时钟与身份。没有分钟记录、已观测的零成交、凭独立交易所证据确认的整分钟停牌和正常成交分别返回 missing、zero、halt、observed。可用 halt_intervals 传入 (start_at,end_at,evidence)；报价与停牌证据冲突会报错。可选 publication_delay_seconds 仅在已证实时填写，缺省时 published_at 为空。实际分钟数据的时间语义和可成交性仍待交付方证明。
+`bounded_calendar` 以 session 为键，值包含 open_at 和 close_at。`start` 与 `end` 是整分钟对齐的半开区间。物理交易年、Parquet 行组时钟和指定会话控制读取范围，投影 OHLCV、时钟与身份。没有分钟记录、已观测的零成交、凭独立交易所证据确认的整分钟停牌和正常成交分别返回 missing、zero、halt、observed。可用 halt_intervals 传入 (start_at,end_at,evidence)；报价与停牌证据冲突会报错。可选 publication_delay_seconds 仅在已证实时填写，缺省时 published_at 为空。供特征使用时指定 as_of、历史版本依据 vintage_evidence 和已核实的 publication_delay_seconds。停牌区间的第 4 项为通知发布时间；缺少该时刻的停牌证据限用于事后标签。数据提供方仍需证明实际分钟源的时间语义与可成交性。

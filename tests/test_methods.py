@@ -1,4 +1,5 @@
 import json
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,7 +17,9 @@ def example():
             yield {"sample_id": f"{day}-{asset}", "asset": asset, "target": "T3",
                    "benchmark": "INDUSTRY", "unit": "return", "decision_at": t.isoformat(),
                    "available_at": (t + timedelta(minutes=1)).isoformat(),
+                   "features_available_at": (t - timedelta(minutes=3)).isoformat(),
                    "end_at": (t + timedelta(days=5)).isoformat(),
+                   "label_available_at": (t + timedelta(days=5)).isoformat(),
                    "y": (0.011 * sign * (day % 9)) - 0.024, "features": [day, sign, day % 9],
                    "missing_reason": "missing_history" if day == 18 and sign < 0 else ""}
 
@@ -78,11 +81,19 @@ class MethodTest(unittest.TestCase):
             previous = [(a, b) for a, b in zip(all_values["A"], all_values["B"])
                         if a["end_at"] < weight["start"] and a["prediction"] is not None and
                         b["prediction"] is not None and a["y"] is not None]
-            den = sum((a["prediction"] - b["prediction"]) ** 2 for a, b in previous)
-            num = sum((a["y"] - b["prediction"]) * (a["prediction"] - b["prediction"]) for a, b in previous)
-            self.assertAlmostEqual(weight["weight_a"], min(1, max(0, num / den)) if den else .5)
-        out = next((run / "elastic_net").glob("*/predictions.jsonl"))
-        self.assertNotIn("y", json.loads(out.read_text().splitlines()[0]))
+            days = defaultdict(list)
+            for a, b in previous:
+                days[a["decision_at"][:10]].append((a, b))
+            partial = []
+            for pairs in days.values():
+                num = sum((a["prediction"] - b["prediction"]) * (a["y"] - b["prediction"]) for a, b in pairs)
+                den = sum((a["prediction"] - b["prediction"]) ** 2 for a, b in pairs)
+                partial.append((num / len(pairs), den / len(pairs)))
+            learn = sum(den > 0 for num, den in partial) >= max(2, self.kw["fold_dates"])
+            expected = (max(0, min(1, sum(p[0] for p in partial) / sum(p[1] for p in partial)))
+                        if learn else .5)
+            self.assertAlmostEqual(weight["weight_a"], expected)
+            self.assertEqual(weight["mature_oof_dates"], len(days))
 
     def test_boundaries_and_data_identity(self):
         for change in ({"end_at": "2026-01-01"}, {"decision_at": "2026-01-01"},
@@ -145,13 +156,106 @@ class MethodTest(unittest.TestCase):
                 self.assertEqual(expected, receipt["train_rows"])
         shifted = [{**r, **{k: datetime.fromisoformat(r[k]).astimezone(timezone(
                      timedelta(hours=8))).isoformat() for k in ("decision_at", "available_at",
-                     "end_at", "label_available_at")}} for r in rows]
+                     "end_at", "label_available_at", "features_available_at")}} for r in rows]
         equivalent = self.run_fit(shifted)
         self.assertEqual(a["run_dir"], equivalent["run_dir"])
         self.assertEqual(0, equivalent["fit_count"])
-        invalid = [{**rows[0], "label_available_at": "2026-01-01"}, *rows[1:]]
+        invalid = [{**rows[0], "label_available_at": "2026-01-01T00:00:00Z"}, *rows[1:]]
         with self.assertRaisesRegex(ValueError, "Unusable label"):
             self.run_fit(invalid)
+
+    def test_direct_input_clock_evidence_and_earlier_cutoff(self):
+        head = self.rows[0]
+        for overrides in (
+                {"label_available_at": None}, {"features_available_at": None},
+                {"features_available_at": head["available_at"]},
+                {"features_available_at": head["decision_at"][:10]},
+                {"label_available_at": head["decision_at"]},
+                {"asset": self.rows[1]["asset"]}):
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                self.run_fit([{**head, **overrides}, *self.rows[1:]])
+        frozen = datetime.fromisoformat(self.rows[39]["decision_at"])
+        allowed = [r for r in self.rows if datetime.fromisoformat(r["end_at"]) < frozen]
+        self.assertGreater(self.run_fit(allowed, cutoff=frozen.isoformat())["fit_count"], 0)
+        for when in (frozen, frozen + timedelta(microseconds=1)):
+            invalid = [{**allowed[0], "label_available_at": when.isoformat()}, *allowed[1:]]
+            with self.assertRaisesRegex(ValueError, "Unusable label"):
+                self.run_fit(invalid, cutoff=frozen.isoformat())
+
+    def test_future_counterfactual_and_serialized_preprocessor(self):
+        import joblib
+        import numpy as np
+
+        # Fold 6 starts on decision day 25. One historic label arrives exactly on the fold
+        # boundary; another becomes available one microsecond earlier.
+        chosen = 6
+        start = datetime.fromisoformat(self.rows[50]["decision_at"])
+        rows = [dict(r) for r in self.rows]
+        rows[24]["label_available_at"] = start.isoformat()
+        rows[25]["label_available_at"] = (start - timedelta(microseconds=1)).isoformat()
+        base = self.run_fit(rows)
+        before = evaluate_methods(base["run_dir"])
+        self.assertEqual(datetime.fromisoformat(before["weights"][chosen]["start"]), start)
+        changed_labels = [{**r, "y": -r["y"] + 7.0}
+                          if datetime.fromisoformat(r["label_available_at"]) >= start else dict(r) for r in rows]
+        labels_result = evaluate_methods(self.run_fit(changed_labels)["run_dir"])
+        changed_inputs = [{**r, "features": [r["features"][0], r["features"][1] + 150, 444.0]}
+                          if datetime.fromisoformat(r["decision_at"]) >= start and r["asset"] == "X"
+                          else dict(r) for r in changed_labels]
+        next_run = self.run_fit(changed_inputs)
+        after = evaluate_methods(next_run["run_dir"])
+        # Same-fold predictions may respond to the sample's own inputs, but not to labels
+        # unavailable at the start of that fold or other validation examples.
+        for method in before["predictions"]:
+            for a, b, c in zip(before["predictions"][method], labels_result["predictions"][method],
+                               after["predictions"][method], strict=True):
+                self.assertEqual((a["sample_id"], a["fold"]), (c["sample_id"], c["fold"]))
+                if a["fold"] <= chosen:
+                    self.assertEqual(a["prediction"], b["prediction"])
+                if a["fold"] < chosen or (a["fold"] == chosen and a["asset"] == "Y"):
+                    self.assertEqual(a["prediction"], c["prediction"])
+        self.assertTrue(any(a["prediction"] != c["prediction"]
+                            for a, c in zip(before["predictions"]["A"], after["predictions"]["A"])
+                            if a["fold"] == chosen and a["asset"] == "X"))
+        self.assertEqual(before["weights"][:chosen + 1], after["weights"][:chosen + 1])
+        actual_past = [r["features"] for r in rows if not r["missing_reason"] and
+                       datetime.fromisoformat(r["label_available_at"]) < start]
+        self.assertNotIn(rows[24]["features"], actual_past)
+        self.assertIn(rows[25]["features"], actual_past)
+        for run in (base, next_run):
+            directory = Path(run["run_dir"]) / "elastic_net" / f"fold-{chosen:05d}"
+            scaler = joblib.load(directory / "model.joblib").named_steps["standardscaler"]
+            np.testing.assert_allclose(scaler.mean_, np.mean(actual_past, axis=0), rtol=0, atol=1e-12)
+            np.testing.assert_allclose(scaler.var_, np.var(actual_past, axis=0), rtol=0, atol=1e-12)
+            self.assertEqual(scaler.n_samples_seen_, len(actual_past))
+            receipt = json.loads((directory / "receipt.json").read_bytes())
+            self.assertEqual(datetime.fromisoformat(receipt["training_labels_mature_through"]),
+                             start - timedelta(microseconds=1))
+        folds_by_time = defaultdict(set)
+        for r in after["predictions"]["learned"]:
+            folds_by_time[r["decision_at"]].add(r["fold"])
+        self.assertTrue(all(len(folds) == 1 for folds in folds_by_time.values()))
+
+    def test_dense_decision_date_has_one_vote(self):
+        from sklearn.dummy import DummyRegressor
+        rows = [{**r, "y": float(r["sample_id"].startswith("13-"))} for r in self.rows
+                if r["asset"] == "X"]
+        dense = rows[13]
+        for i in range(39):
+            rows.append({**dense, "asset": f"other-{i}", "sample_id": f"13-other-{i}"})
+        def constant(name):
+            return DummyRegressor(strategy="constant", constant=int(name == "elastic_net"))
+        # Fixed predictions isolate the blend estimator from the base models.
+        with patch("tickmark.methods._model", side_effect=constant):
+            result = evaluate_methods(self.run_fit(rows, min_train_dates=2, fold_dates=2)["run_dir"])
+        weights = result["weights"]
+        self.assertTrue(any(w["informative_oof_dates"] == 1 and w["fallback_equal"] and w["weight_a"] == .5
+                            for w in weights))
+        final = weights[-1]
+        self.assertEqual(final["minimum_oof_dates"], 2)
+        self.assertGreater(final["mature_oof_rows"], final["mature_oof_dates"] + 30)
+        self.assertAlmostEqual(final["weight_a"], 1 / final["mature_oof_dates"])
+        self.assertNotAlmostEqual(final["weight_a"], 40 / final["mature_oof_rows"])
 
     def test_method_registry(self):
         self.assertEqual(list_methods("T7"), ("quantile_20",))

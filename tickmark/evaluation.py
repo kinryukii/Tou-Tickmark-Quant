@@ -1,5 +1,6 @@
 """Score saved T3 out-of-fold forecasts against the same eligible population."""
 from collections import Counter, defaultdict
+from datetime import datetime, timezone
 from math import sqrt
 from statistics import mean
 
@@ -73,6 +74,53 @@ def _summary(rows, *, absolute_error=True):
     return values
 
 
+def primary_stability(a, b):
+    """Paired loss differential by decision date. Overlapping five-session labels share observations."""
+    by_day = {}
+    for key, ra in a.items():
+        rb = b[key]
+        if not (ra.get("model_ready", True) and rb.get("model_ready", True)):
+            continue
+        if ra.get("y") != rb.get("y"):
+            raise ValueError("Mismatched outcomes in primary comparison")
+        decision, start, end = [datetime.fromisoformat(ra[k]).astimezone(timezone.utc)
+                                for k in ("decision_at", "available_at", "end_at")]
+        day = decision.date()
+        group = by_day.setdefault(day, {"fold": ra["fold"], "start": start, "end": end, "deltas": []})
+        if group["fold"] != ra["fold"]:
+            raise ValueError("Decision date split across validation folds")
+        group["start"], group["end"] = min(start, group["start"]), max(end, group["end"])
+        y, pa, pb = ra["y"], ra["prediction"], rb["prediction"]
+        if None not in (y, pa, pb):
+            group["deltas"].append(abs(y-pa) - abs(y-pb))
+    dates = sorted(by_day)
+    daily = {d: mean(g["deltas"]) for d, g in by_day.items() if g["deltas"]}
+    folds = defaultdict(list)
+    for d, delta in sorted(daily.items()):
+        folds[str(by_day[d]["fold"])].append(delta)
+    fold_stats = {f: {"days": len(values), "mean_delta": mean(values)} for f, values in folds.items()}
+    phases = []
+    for offset in range(min(5, len(dates))):
+        previous_end = None
+        observations = []
+        scheduled = 0
+        for d in dates[offset:]:
+            panel = by_day[d]
+            if previous_end is not None and panel["start"] <= previous_end:
+                continue
+            scheduled += 1
+            previous_end = panel["end"]
+            if d in daily:
+                observations.append(daily[d])
+        phases.append({"start_offset": offset, "scheduled_dates": scheduled, "scored_dates": len(observations),
+                       "mean_delta": _mean_or_none(observations)})
+    return {"metric": "daily mean paired MAE(A) minus MAE(B); positive favours B",
+            "scheduled_dates": len(dates), "paired_dates": len(daily),
+            "mean_delta": _mean_or_none(list(daily.values())), "by_fold": fold_stats,
+            "folds_favouring_B": sum(f["mean_delta"] > 0 for f in fold_stats.values()),
+            "scored_folds": len(fold_stats), "disjoint_label_windows_by_start_offset": phases}
+
+
 def prediction_report(variants, meta):
     """Report full-universe and common support; retain warmup/excluded rows separately."""
     indexes = {}
@@ -128,6 +176,7 @@ def prediction_report(variants, meta):
         else:
             case[label] = None
     return {"methods": by_name, "common_rows": len(common),
+            "primary_stability": primary_stability(indexes["A"], indexes["B"]),
             "paired_20_session_relative_strength": _summary(baseline, absolute_error=False),
             "examples": case}
 

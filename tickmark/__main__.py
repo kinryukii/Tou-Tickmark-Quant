@@ -60,6 +60,15 @@ def main():
     if resumed["reference"] != fitted["reference"] or resumed["fit_count"] != 0:
         raise RuntimeError("Changing chunk size or resuming changed the fitted run or market inputs")
     changed = pipeline.evaluate(resumed["reference"], meter, fixed_weight=0.25)
+    if changed["study_classification"] != "exploratory_development":
+        raise RuntimeError("A post-hoc weight was reported as an original comparison")
+    weights = report["combination"]["weights"]
+    for fold in weights:
+        if (fold["informative_oof_dates"] < fold["minimum_oof_dates"] and
+                (fold["weight_a"] != 0.5 or not fold["fallback_equal"])):
+            raise RuntimeError("Learned weight used insufficient historical dates")
+        if fold["mature_oof_through"] and fold["mature_oof_through"] >= fold["start"]:
+            raise RuntimeError("Weight history overlaps its evaluation fold")
     if checked["fit_count"] or changed["fit_count"]:
         raise RuntimeError("A fusion requested new base fits")
     changed_report = storage.read(changed["report"])
@@ -78,6 +87,10 @@ def main():
            "equal_weight_evaluation": checked, "changed_weight_evaluation": changed,
            "chunk_and_resume_check": {"block_sizes": [32, 11], "same_inputs_and_run": True,
                                       "fit_count": resumed["fit_count"], "reused_fold_units": resumed["reused_folds"]},
+           "research_controls": {"evaluation_folds_checked": len(weights),
+                                 "posthoc_weight": changed["study_classification"],
+                                 "independent_test_evidence": False,
+                                 "primary_paired_dates": report["prediction"]["primary_stability"]["paired_dates"]},
            "real_training_started": False, "real_data_rows_read": 0}
     storage.atomic_write(pipeline.VAR / scope / "acceptance.json", out)
     return out, 0

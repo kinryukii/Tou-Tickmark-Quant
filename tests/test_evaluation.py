@@ -10,7 +10,8 @@ class EvaluationTest(unittest.TestCase):
         meta = {str(i): dict(asset=str(i), sector="hardware", market="US", decision_at="t",
                              baseline=-i) for i in range(3)}
         def rows(pred):
-            return [dict(sample_id=str(i), asset=str(i), y=y, benchmark="IT", decision_at="t",
+            return [dict(sample_id=str(i), asset=str(i), y=y, benchmark="IT", decision_at="2024-04-01T20:05:00Z",
+                         available_at="2024-04-02T13:30:00Z", end_at="2024-04-08T20:00:00Z",
                          fold=1, prediction=p, missing_reason="input" if p is None else "")
                     for i, (y, p) in enumerate(zip([0.1, -0.2, 0.2], pred))]
         group = {"A": rows([0.2, -0.18, 0]), "B": rows([0.1, 0.1, None])}
