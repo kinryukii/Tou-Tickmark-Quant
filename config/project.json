@@ -1,0 +1,10 @@
+{
+  "brief": "V1.0 / 2026-12-03",
+  "data_root": "D:/Tou Tickmark Quant-DATA",
+  "artifacts": "var",
+  "development_end_exclusive": "2026-01-01",
+  "first_target": "T3",
+  "initial_cash_usd": "100000.00",
+  "first_train_dates": 30,
+  "fold_dates": 20
+}
