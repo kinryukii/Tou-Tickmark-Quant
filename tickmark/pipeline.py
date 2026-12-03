@@ -5,22 +5,31 @@ from importlib.metadata import version
 from pathlib import Path
 from time import perf_counter
 
-from . import account, attribution, data, evaluation, methods, replay, storage, study
+from . import account, attribution, data, evaluation, layout, methods, replay, storage, study
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = storage.read(ROOT / "config" / "project.json")
 CUTOFF = CONFIG["development_end_exclusive"]
-VAR = ROOT / CONFIG["artifacts"]
+LAYOUT = layout.Layout.from_config(ROOT, CONFIG)
 
 
 def _implementation(*names):
     return {n: storage.file_hash(Path(__file__).parent / (n + ".py")) for n in names}
 
 
-def _verify_files(folder, manifest):
-    for name, checksum in manifest["files"].items():
-        if storage.file_hash(folder / name) != checksum:
+def _verified_manifest(folder, expected):
+    layout.check_tree(folder)
+    manifest = storage.read(folder / "manifest.json")
+    if set(manifest["files"]) != set(expected):
+        raise ValueError(f"Unexpected artifact members: {folder}")
+    for name in expected:
+        if storage.file_hash(folder / name) != manifest["files"][name]:
             raise ValueError(f"Artifact failed integrity check: {folder / name}")
+    return manifest
+
+
+def _payload_bytes(folder, names):
+    return (folder / "manifest.json").stat().st_size + sum((folder / name).stat().st_size for name in names)
 
 
 def _artifact(folder, payload, lists, documents=None):
@@ -33,22 +42,32 @@ def _artifact(folder, payload, lists, documents=None):
     storage.write(folder / "manifest.json", manifest)
 
 
+def _study_scope(name):
+    scope = LAYOUT.scope("training", name)
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        layout.safe_child(scope, "research_trials.sqlite3" + suffix)
+    return scope
+
+
 def status():
-    out = data.preflight(CONFIG["data_root"], cutoff=CUTOFF)
+    out = data.preflight(layout.safe_child(LAYOUT.data), cutoff=CUTOFF)
     if out["ready"] and out.get("kind") != "real":
         out.update(ready=False, status="waiting_for_real_data", missing=["real development delivery"])
     if not out["ready"]:
-        normalized = Path(CONFIG["data_root"]) / "training-input"
+        normalized = layout.safe_child(LAYOUT.data, "training-input")
         out["delivery_tables_present"] = {role: any(
-            p.suffix.lower() in (".csv", ".parquet") for p in (normalized / role).glob("*")
+            p.suffix.lower() in (".csv", ".parquet") for p in layout.safe_child(normalized, role).glob("*")
         ) for role in ("calendar", "universe", "prices")}
-    return {**out, "brief": CONFIG["brief"], "source_root": str(ROOT),
-            "data_root": CONFIG["data_root"], "artifacts": str(VAR), "target": CONFIG["first_target"],
+    training = _study_scope("development")
+    return {**out, "brief": CONFIG["brief"], "source_root": str(LAYOUT.source),
+            "data_root": str(LAYOUT.data), "training_root": str(LAYOUT.training),
+            "results_root": str(LAYOUT.results), "analysis_root": str(LAYOUT.analysis),
+            "formal_test_root": str(LAYOUT.formal), "target": CONFIG["first_target"],
             "real_training_started_by_status": False,
-            "registered_development": study.summary(VAR / "development")}
+            "registered_development": study.summary(training)}
 
 
-def _bundle(scope, rows, tape):
+def _bundle(scope_name, rows, tape):
     keys = ("sample_id", "asset", "decision_at", "available_at", "end_at", "benchmark",
             "sector", "market", "trade_eligible", "baseline", "rank")
     meta = [{k: r[k] for k in keys} for r in rows]
@@ -57,11 +76,14 @@ def _bundle(scope, rows, tape):
         for row in collection:
             h.update(storage.encode(row) + b"\n")
         h.update(b"\n")
-    folder = scope / "execution_inputs" / h.hexdigest()
-    storage.publish(folder, lambda temp: _artifact(temp, {"id": folder.name}, {
-        "roster.jsonl": meta, "tape.jsonl": tape
+    folder = LAYOUT.path("results", scope_name, "execution_inputs", h.hexdigest())
+    names = ("roster.jsonl", "tape.jsonl")
+    created = storage.publish(folder, lambda temp: _artifact(temp, {"id": folder.name}, {
+        names[0]: meta, names[1]: tape
     }))
-    return folder.name
+    if not created and _verified_manifest(folder, names)["id"] != folder.name:
+        raise ValueError("Execution input identity mismatch")
+    return folder.name, _payload_bytes(folder, names) if created else 0
 
 
 def _protocol():
@@ -79,49 +101,59 @@ def _protocol():
 def fit(scope_name, data_root, meter, *, block_size=32):
     if scope_name not in ("engineering", "development"):
         raise ValueError("Unknown training scope")
-    scope = VAR / scope_name
+    training = _study_scope(scope_name)
+    candidate = Path(data_root).absolute()
+    if scope_name == "development":
+        if candidate != LAYOUT.data:
+            raise ValueError("Development fits require the configured data delivery root")
+        data_root = layout.safe_child(LAYOUT.data)
+    else:
+        fixtures = LAYOUT.path("training", "engineering", "fixtures")
+        if not candidate.is_relative_to(fixtures) or candidate == fixtures:
+            raise ValueError("Engineering fits require a generated training fixture")
+        data_root = layout.safe_child(fixtures, *candidate.relative_to(fixtures).parts)
     pf = data.preflight(data_root, cutoff=CUTOFF)
     kind = "synthetic" if scope_name == "engineering" else "real"
     if not pf["ready"] or pf.get("kind") != kind:
         raise ValueError("Data preflight: " + str(pf))
     spec = {"delivery_id": pf["delivery_id"], "cutoff": pf["cutoff"], "protocol": _protocol()}
-    with study.track(scope, "fit", spec) as trial:
-        result = _fit(scope, kind, data_root, meter, block_size, spec)
+    with study.track(training, "fit", spec) as trial:
+        result = _fit(scope_name, kind, data_root, meter, block_size, spec)
         ref = result["reference"]
         trial.result = dict(ref)
         ref["registered_fit"] = trial.key
-    storage.atomic_write(scope / "last_fit.json", ref)
+    storage.atomic_write(LAYOUT.path("training", scope_name, "last_fit.json"), ref)
     return result
 
 
-def _fit(scope, kind, data_root, meter, block_size, spec):
+def _fit(scope_name, kind, data_root, meter, block_size, spec):
     start = perf_counter()
     cutoff = spec["cutoff"]
-    old_size = storage.tree_bytes(scope)
     rows, tape = data.prepare_t3(data_root, cutoff=cutoff, block_size=block_size)
     prepared = perf_counter()
     if {r["delivery_id"] for r in rows} != {spec["delivery_id"]}:
         raise ValueError("Delivery changed after study registration")
-    bundle_id = _bundle(scope, rows, tape)
+    bundle_id, bundle_bytes = _bundle(scope_name, rows, tape)
     del tape
     stored = perf_counter()
     fit_result = methods.run_methods(
-        rows, scope / "models", data_version=rows[0]["delivery_id"],
+        rows, LAYOUT.path("training", scope_name, "models"), data_version=rows[0]["delivery_id"],
+        result_store=LAYOUT.path("results", scope_name, "models"),
         feature_version=rows[0]["feature_version"], label_version="T3-5-session-relative-v1",
         cutoff=cutoff, min_train_dates=CONFIG["first_train_dates"], fold_dates=CONFIG["fold_dates"],
         resource_snapshot=meter.snapshot,
     )
     del rows
     run_id = Path(fit_result["run_dir"]).name
-    ref = {"scope": scope.name, "run_id": run_id, "execution_inputs": bundle_id, "kind": kind}
+    ref = {"scope": scope_name, "run_id": run_id, "execution_inputs": bundle_id, "kind": kind}
     return {**fit_result, "reference": ref, "timing_s": {
         "read_and_prepare": round(prepared - start, 5),
         "publish_replay_inputs": round(stored - prepared, 5),
         "fit_and_save": round(perf_counter() - stored, 5)},
-        "resources_after_fit": meter.snapshot(), "incremental_bytes": storage.tree_bytes(scope) - old_size}
+        "resources_after_fit": meter.snapshot(), "incremental_bytes": fit_result["incremental_bytes"] + bundle_bytes}
 
 
-def _saved_replay(scope, ref, scores, meta, tape, scenario, passive, impl, *, sector_neutral=False):
+def _saved_replay(scope_name, ref, scores, meta, tape, scenario, passive, impl, *, sector_neutral=False):
     # Merge variants/reruns which actually generated an identical execution signal.
     h = hashlib.sha256()
     for r in scores:
@@ -131,7 +163,7 @@ def _saved_replay(scope, ref, scores, meta, tape, scenario, passive, impl, *, se
     key = {"execution_inputs": ref["execution_inputs"], "signal": h.hexdigest(),
            "cost": scenario, "passive": passive, "sector_neutral": sector_neutral, "initial_cash": CONFIG["initial_cash_usd"],
            "implementation": impl}
-    folder = scope / "replays" / storage.digest(key)
+    folder = LAYOUT.path("results", scope_name, "replays", storage.digest(key))
     def build(temp):
         out = replay.replay_scores(scores, meta, tape, initial_cash=CONFIG["initial_cash_usd"],
                                    scenario=scenario, passive=passive, sector_neutral=sector_neutral)
@@ -140,22 +172,23 @@ def _saved_replay(scope, ref, scores, meta, tape, scenario, passive, impl, *, se
                   {name + ".jsonl": out[name] for name in ("trace", "journal", "curve")},
                   {"contributions.json": contributions})
     created = storage.publish(folder, build)
-    manifest = storage.read(folder / "manifest.json")
+    members = ("trace.jsonl", "journal.jsonl", "curve.jsonl", "contributions.json")
+    manifest = _verified_manifest(folder, members)
     if manifest["identity"] != key:
         raise ValueError("Replay identity mismatch")
-    _verify_files(folder, manifest)
-    return {"artifact": str(folder.relative_to(scope)), "metrics": manifest["metrics"],
-            "contributions": str((folder / "contributions.json").relative_to(scope))}, created
+    artifact = Path("replays") / folder.name
+    return {"artifact": str(artifact), "metrics": manifest["metrics"],
+            "contributions": str(artifact / "contributions.json")}, _payload_bytes(folder, members) if created else 0
 
 
-def _attach_traces(scope, cases, accounts):
+def _attach_traces(scope_name, cases, accounts):
     wanted = {v["sample_id"] for v in cases.values() if v}
     traces = {}
     import json
     for variant, entry in accounts.items():
         if variant not in ("A", "B"):
             continue
-        with (scope / entry["artifact"] / "trace.jsonl").open("rb") as stream:
+        with LAYOUT.path("results", scope_name, entry["artifact"], "trace.jsonl").open("rb") as stream:
             for line in stream:
                 r = json.loads(line)
                 if r.get("sample_id") in wanted:
@@ -173,26 +206,28 @@ def evaluate(ref, meter, *, fixed_weight=study.PLANNED_FIXED_WEIGHT):
             raise ValueError("Invalid local artifact identity")
     if not math.isfinite(fixed_weight) or not 0 <= fixed_weight <= 1:
         raise ValueError("Fixed weight must be within [0, 1]")
-    scope = VAR / ref["scope"]
+    scope_name = ref["scope"]
+    training = _study_scope(scope_name)
     identity = {k: ref[k] for k in ("run_id", "scope", "kind", "execution_inputs")}
     spec = {"fit_identity": identity, "registered_fit": ref.get("registered_fit"),
             "fixed_weight": float(fixed_weight), "protocol_id": storage.digest(_protocol())}
-    with study.track(scope, "evaluation", spec, planned_fit=ref.get("registered_fit"), weight=fixed_weight) as trial:
-        result = _evaluate(ref, scope, meter, fixed_weight, trial)
+    with study.track(training, "evaluation", spec, planned_fit=ref.get("registered_fit"), weight=fixed_weight) as trial:
+        result = _evaluate(ref, scope_name, meter, fixed_weight, trial)
         trial.result = {"report": result["report"]}
-    result["study_totals"] = study.summary(scope)
-    storage.atomic_write(scope / "last_evaluation.json", result)
+    result["study_totals"] = study.summary(training)
+    storage.atomic_write(LAYOUT.path("results", scope_name, "last_evaluation.json"), result)
     return result
 
 
-def _evaluate(ref, scope, meter, fixed_weight, trial):
+def _evaluate(ref, scope_name, meter, fixed_weight, trial):
     start = perf_counter()
-    folder = scope / "execution_inputs" / ref["execution_inputs"]
-    manifest = storage.read(folder / "manifest.json")
-    _verify_files(folder, manifest)
+    folder = LAYOUT.path("results", scope_name, "execution_inputs", ref["execution_inputs"])
+    if _verified_manifest(folder, ("roster.jsonl", "tape.jsonl"))["id"] != folder.name:
+        raise ValueError("Execution input identity mismatch")
     meta = {r["sample_id"]: r for r in storage.read_lines(folder / "roster.jsonl")}
     tape = storage.read_lines(folder / "tape.jsonl")
-    result = methods.evaluate_methods(scope / "models" / "runs" / ref["run_id"], fixed_weight=fixed_weight)
+    result = methods.evaluate_methods(LAYOUT.path("training", scope_name, "models", "runs", ref["run_id"]),
+                                      fixed_weight=fixed_weight, result_store=LAYOUT.path("results", scope_name, "models"))
     scores = result.pop("predictions")
     if fixed_weight != 0.5:
         scores["fixed"] = scores.pop("equal")
@@ -202,6 +237,7 @@ def _evaluate(ref, scope, meter, fixed_weight, trial):
     scored = perf_counter()
     outcomes, attribution, sector_comparison = {}, {}, {}
     new_count = 0
+    new_bytes = 0
     impl = _implementation("account", "replay", "attribution")
     available_assets = {r["asset"] for r in tape}
     simple = [{**r, "prediction": meta[r["sample_id"]]["baseline"] if r["model_ready"] else None,
@@ -214,19 +250,21 @@ def _evaluate(ref, scope, meter, fixed_weight, trial):
                 variants[etf] = (scores["A"], etf)
         group = {}
         for name, (rows, passive) in variants.items():
-            entry, created = _saved_replay(scope, ref, rows, meta, tape, scenario, passive, impl)
+            entry, size = _saved_replay(scope_name, ref, rows, meta, tape, scenario, passive, impl)
             group[name] = entry
-            new_count += int(created)
+            new_count += int(size > 0)
+            new_bytes += size
         outcomes[scenario] = group
         attribution[scenario] = evaluation.account_differences(group)
         neutral = {}
         for name, rows in {**scores, "past_20_session_peer_strength": simple}.items():
-            entry, created = _saved_replay(scope, ref, rows, meta, tape, scenario, None,
-                                           impl, sector_neutral=True)
+            entry, size = _saved_replay(scope_name, ref, rows, meta, tape, scenario, None,
+                                        impl, sector_neutral=True)
             neutral[name] = entry
-            new_count += int(created)
+            new_count += int(size > 0)
+            new_bytes += size
         sector_comparison[scenario] = {"accounts": neutral, "changes_vs_A": evaluation.account_differences(neutral)}
-    _attach_traces(scope, predictive["examples"], outcomes["normal"])
+    _attach_traces(scope_name, predictive["examples"], outcomes["normal"])
     unavailable = {}
     for scenario in outcomes:
         for allocation, group in (("unrestricted", outcomes[scenario]),
@@ -242,19 +280,21 @@ def _evaluate(ref, scope, meter, fixed_weight, trial):
     report = {"identity": spec, "research_use": "engineering_fixture" if ref["kind"] == "synthetic" else "development_only",
               "selection": {"classification": trial.classification, "primary_endpoint": study.PRIMARY,
                             "independent_test_evidence": False, "automatic_model_adoption": False},
+              "replay_reference_base": {"role": "results", "scope": scope_name},
               "prediction": predictive, "accounts": outcomes, "changes_vs_A": attribution,
               "fixed_sector_budgets": sector_comparison, "accounts_unavailable": unavailable,
               "unavailable_passive_benchmarks": sorted({"SPY", "QQQ"} - available_assets),
               "combination": result, "fixed_variant_label": "equal" if fixed_weight == 0.5 else "fixed",
               "population": "All historical eligible samples; common support reported separately",
               "costs": "Engineering normal/high execution proxies. See account.COST_SCENARIOS."}
-    path = scope / "reports" / (storage.digest(spec) + ".json")
+    path = LAYOUT.path("analysis", scope_name, "reports", storage.digest(spec) + ".json")
     if path.exists():
         if storage.read(path) != report:
             raise ValueError("Different evaluation for identical inputs and implementation")
     else:
         storage.atomic_write(path, report)
-    receipt = {"reference": ref, "report": str(path), "common_rows": predictive["common_rows"],
+        new_bytes += path.stat().st_size
+    receipt = {"incremental_bytes": new_bytes, "reference": ref, "report": str(path), "common_rows": predictive["common_rows"],
                "fit_count": 0, "study_classification": trial.classification, "new_replays": new_count, "fixed_weight": fixed_weight, "accounts_unavailable": unavailable,
                "timing_s": {"load_blend_score": round(scored-start, 5),
                             "accounts_and_attribution": round(perf_counter()-scored, 5)},

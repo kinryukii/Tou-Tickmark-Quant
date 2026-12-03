@@ -3,7 +3,7 @@ import argparse
 import json
 import sys
 
-from . import pipeline, storage
+from . import layout, pipeline, storage
 from .resources import JobMeter
 
 
@@ -21,22 +21,34 @@ def main():
         return pipeline.status(), 0
     meter = JobMeter()
     if args.command == "evaluate":
-        ref_file = pipeline.VAR / args.scope / "last_fit.json"
+        ref_file = pipeline.LAYOUT.path("training", args.scope, "last_fit.json")
         if not ref_file.is_file():
-            return {"status": "no_saved_fit", "scope": args.scope}, 2
-        return pipeline.evaluate(storage.read(ref_file), meter, fixed_weight=args.weight_a), 0
+            outcome = {"status": "no_saved_fit", "scope": args.scope}
+            if args.scope == "engineering":
+                # Historical receipts keep their original paths and are not new research evidence.
+                outcome["legacy_receipt_location"] = str(pipeline.ROOT / "var" / "engineering" / "acceptance.json")
+            return outcome, 2
+        reference = storage.read(ref_file)
+        if reference.get("scope") != args.scope:
+            raise ValueError("Saved fit belongs to another scope")
+        return pipeline.evaluate(reference, meter, fixed_weight=args.weight_a), 0
     acceptance = args.command == "acceptance"
     if acceptance:
         from . import fixture
         scope = "engineering"
         version = storage.file_hash(fixture.__file__)[:16]
-        root = fixture.write_fixture(pipeline.VAR / "fixtures" / version)
+        root = pipeline.LAYOUT.path("training", scope, "fixtures", version)
+        if not storage.publish(root, fixture.write_fixture):
+            layout.check_tree(root)
+            if not (root / fixture.MANIFEST).is_file():
+                raise ValueError("Published fixture is missing its delivery manifest")
+            fixture.write_fixture(root)  # Validate the published fixture version before reuse.
     else:
         current = pipeline.status()
         if not current["ready"]:
             return current, 2
         scope = "development"
-        root = pipeline.CONFIG["data_root"]
+        root = pipeline.LAYOUT.data
     fitted = pipeline.fit(scope, root, meter)
     checked = pipeline.evaluate(fitted["reference"], meter)
     if checked["common_rows"] <= 0:
@@ -59,6 +71,12 @@ def main():
     resumed = pipeline.fit(scope, root, meter, block_size=11)
     if resumed["reference"] != fitted["reference"] or resumed["fit_count"] != 0:
         raise RuntimeError("Changing chunk size or resuming changed the fitted run or market inputs")
+    if resumed["incremental_bytes"] != 0:
+        raise RuntimeError("Identical fit published duplicate model, prediction or execution payloads")
+    repeated = pipeline.evaluate(resumed["reference"], meter)
+    if (repeated["report"] != checked["report"] or repeated["fit_count"] != 0 or
+            repeated["new_replays"] != 0 or repeated["incremental_bytes"] != 0):
+        raise RuntimeError("Identical evaluation published duplicate results or analysis")
     changed = pipeline.evaluate(resumed["reference"], meter, fixed_weight=0.25)
     if changed["study_classification"] != "exploratory_development":
         raise RuntimeError("A post-hoc weight was reported as an original comparison")
@@ -76,6 +94,9 @@ def main():
         for name in ("A", "B", "learned", "SPY", "QQQ"):
             if entries[name]["artifact"] != changed_report["accounts"][costs][name]["artifact"]:
                 raise RuntimeError("Fixed-weight change invalidated independent accounts")
+        for name, entry in report["fixed_sector_budgets"][costs]["accounts"].items():
+            if name != "equal" and entry["artifact"] != changed_report["fixed_sector_budgets"][costs]["accounts"][name]["artifact"]:
+                raise RuntimeError("Fixed-weight change invalidated independent sector-budget accounts")
     from pathlib import Path
     base_receipts = [storage.read(p) for p in Path(fitted["run_dir"]).glob("*/fold-*/receipt.json")]
     fitted_models = sum(r["fit_count"] for r in base_receipts)
@@ -91,8 +112,12 @@ def main():
                                  "posthoc_weight": changed["study_classification"],
                                  "independent_test_evidence": False,
                                  "primary_paired_dates": report["prediction"]["primary_stability"]["paired_dates"]},
+           "storage_controls": {"identical_fit_payload_bytes": resumed["incremental_bytes"],
+                                "identical_evaluation_payload_bytes": repeated["incremental_bytes"],
+                                "identical_evaluation_new_replays": repeated["new_replays"],
+                                "changed_weight_base_fits": changed["fit_count"]},
            "real_training_started": False, "real_data_rows_read": 0}
-    storage.atomic_write(pipeline.VAR / scope / "acceptance.json", out)
+    storage.atomic_write(pipeline.LAYOUT.path("results", scope, "acceptance.json"), out)
     return out, 0
 
 

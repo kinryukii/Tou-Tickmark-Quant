@@ -257,6 +257,85 @@ class MethodTest(unittest.TestCase):
         self.assertAlmostEqual(final["weight_a"], 1 / final["mature_oof_dates"])
         self.assertNotAlmostEqual(final["weight_a"], 40 / final["mature_oof_rows"])
 
+    def test_split_stores_reuse_repair_and_no_cross_domain_copies(self):
+        root = Path(self.tmp.name)
+        train, results = root / "training", root / "results"
+        def fit():
+            return run_methods(self.rows, train, result_store=results, **self.kw)
+        first = fit()
+        run = Path(first["run_dir"])
+        self.assertGreater(first["fit_count"], 0)
+        self.assertFalse(list(train.rglob("*.jsonl")))
+        self.assertFalse(list(results.rglob("*.joblib")))
+        self.assertEqual(len(list(results.glob("datasets/*/evaluation_inputs.jsonl"))), 1)
+        files = [p for p in root.rglob("*") if p.is_file()]
+        self.assertEqual(sum(p.stat().st_size for p in files), first["incremental_bytes"])
+        receipts = [json.loads(p.read_bytes()) for p in run.glob("*/fold-*/receipt.json")]
+        digests = {r["predictions_sha256"] for r in receipts}
+        self.assertEqual({p.stem for p in (results / "predictions").glob("*.jsonl")}, digests)
+        with self.assertRaisesRegex(ValueError, "requires.*result_store"):
+            evaluate_methods(run)
+        before = evaluate_methods(run, result_store=results)
+        self.assertGreater(len(before["predictions"]["learned"]), 0)
+        with patch("tickmark.methods._model", side_effect=AssertionError("unexpected fit")):
+            reused = fit()
+            self.assertEqual((reused["fit_count"], reused["incremental_bytes"]), (0, 0))
+            self.assertEqual(set(files), {p for p in root.rglob("*") if p.is_file()})
+            lost = next(r for r in receipts if r["method"] == "shallow_gbr" and r["fit_count"])
+            blob = results / "predictions" / (lost["predictions_sha256"] + ".jsonl")
+            size = blob.stat().st_size
+            blob.unlink()
+            with self.assertRaisesRegex(ValueError, "resume its original fit"):
+                evaluate_methods(run, result_store=results)
+            repaired = fit()
+            self.assertEqual((repaired["fit_count"], repaired["recovered_prediction_files"],
+                              repaired["incremental_bytes"]), (0, 1, size))
+            self.assertEqual(evaluate_methods(run, result_store=results), before)
+            blob.write_text("damaged", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                fit()
+            self.assertEqual(blob.read_text(encoding="utf-8"), "damaged")
+        with self.assertRaisesRegex(ValueError, "separate physical"):
+            run_methods(self.rows, train, result_store=train / "results", **self.kw)
+
+    def test_concurrent_result_publish_has_one_winner(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from tickmark.methods import _publish_predictions
+        from threading import Barrier
+        ready = Barrier(2)
+        store = Path(self.tmp.name)
+        def publish():
+            ready.wait(timeout=10)
+            return _publish_predictions(store, [{"sample_id": "same", "prediction": .125}])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tasks = [pool.submit(publish) for _ in range(2)]
+            results = [task.result() for task in tasks]
+        self.assertEqual(results[0][0], results[1][0])
+        path, = (store / "predictions").iterdir()
+        self.assertEqual(sorted(r[1] for r in results), [0, path.stat().st_size])
+
+    def test_interrupted_external_publish_is_idempotent(self):
+        from tickmark import methods
+        root = Path(self.tmp.name)
+        train, results = root / "train", root / "result"
+        original = methods._put
+        def stop_before_receipt(path, value):
+            if path.name == "receipt.json":
+                raise OSError("injected before training commit")
+            original(path, value)
+        with patch("tickmark.methods._put", side_effect=stop_before_receipt):
+            with self.assertRaisesRegex(OSError, "injected"):
+                run_methods(self.rows, train, result_store=results, **self.kw)
+        self.assertFalse(list(train.rglob("receipt.json")))
+        orphan, = (results / "predictions").glob("*.jsonl")
+        original_time = orphan.stat().st_mtime_ns
+        done = run_methods(self.rows, train, result_store=results, **self.kw)
+        self.assertEqual(orphan.stat().st_mtime_ns, original_time)
+        published = {json.loads(p.read_bytes())["predictions_sha256"]
+                     for p in Path(done["run_dir"]).glob("*/fold-*/receipt.json")}
+        self.assertEqual(published, {p.stem for p in (results / "predictions").glob("*.jsonl")})
+        self.assertIn(orphan.stem, published)
+
     def test_method_registry(self):
         self.assertEqual(list_methods("T7"), ("quantile_20",))
         self.assertIn("quantile_90", list_methods("T6"))

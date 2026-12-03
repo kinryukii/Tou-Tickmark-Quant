@@ -492,10 +492,11 @@ def freeze_delivery(root, *, first_decision, last_decision, cutoff=HARD_STOP, ve
     if not first_decision <= last_decision < cutoff <= HARD_STOP:
         raise ValueError("invalid decision or development boundary")
     parts = []
-    directory = root / "training-input"
+    from .layout import safe_child
+    directory = safe_child(root, "training-input")
     seen_roles = set()
     for role in sorted(ROLES):
-        base = directory / role
+        base = safe_child(directory, role)
         for path in sorted(base.glob("*")):
             if path.suffix.lower() not in (".csv", ".parquet"):
                 continue
@@ -523,7 +524,7 @@ def freeze_delivery(root, *, first_decision, last_decision, cutoff=HARD_STOP, ve
             part["sha256"] = hashlib.file_digest(handle, "sha256").hexdigest()
     payload = {"schema": 1, "kind": "real", "version": version, "exclusive_cutoff": cutoff,
                "first_decision": first_decision, "last_decision": last_decision, "partitions": parts}
-    destination = root / MANIFEST
+    destination = safe_child(root, MANIFEST)
     if destination.exists():
         if json.loads(destination.read_text(encoding="utf-8-sig")) != payload:
             raise ValueError("existing frozen delivery differs; use a new version directory")
@@ -553,7 +554,11 @@ def _main():
     cmd.add_argument("--cutoff", default=HARD_STOP)
     cmd.add_argument("--version", required=True)
     args = parser.parse_args()
-    print(freeze_delivery(args.root, first_decision=args.first_decision,
+    from .layout import Layout
+    source = Path(__file__).resolve().parents[1]
+    config = json.loads((source / "config" / "project.json").read_bytes())
+    selected = Layout.from_config(source, config).delivery_path(args.root)
+    print(freeze_delivery(selected, first_decision=args.first_decision,
                           last_decision=args.last_decision, cutoff=args.cutoff, version=args.version))
 
 

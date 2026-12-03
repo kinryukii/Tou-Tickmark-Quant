@@ -1,7 +1,10 @@
 {
   "brief": "V1.1 / 2026-12-03",
-  "data_root": "D:/Tou Tickmark Quant-DATA",
-  "artifacts": "var",
+  "data_root": "../Tou Tickmark Quant-DATA",
+  "training_root": "../Tou Tickmark Quant-TRAINING",
+  "results_root": "../Tou Tickmark Quant-RESULTS",
+  "analysis_root": "../Tou Tickmark Quant-ANALYSIS",
+  "formal_test_root": "../Tou Tickmark Quant-FORMAL-TEST",
   "development_end_exclusive": "2026-01-01",
   "first_target": "T3",
   "initial_cash_usd": "100000.00",

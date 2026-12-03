@@ -12,6 +12,8 @@ import tempfile
 import time
 import uuid
 
+from .layout import safe_child
+
 
 HARD_CUTOFF = "2026-01-01"
 DEFAULT_PAIR = ("elastic_net", "shallow_gbr")
@@ -107,7 +109,63 @@ def _publish(directory, writer):
         return True
     finally:
         if staging.exists():
-            shutil.rmtree(staging)
+            if staging.parent.resolve() != directory.parent.resolve() or not staging.name.startswith(".partial-"):
+                raise ValueError("Unexpected staging path")
+            shutil.rmtree(safe_child(staging))
+
+
+def _blob(result_store, digest):
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise ValueError("Invalid prediction digest")
+    return safe_child(result_store, "predictions", digest + ".jsonl")
+
+
+def _publish_predictions(result_store, records, *, expected=None):
+    """Commit one immutable result file; competing publishers share its checksum identity."""
+    folder = safe_child(result_store, "predictions")
+    folder.mkdir(parents=True, exist_ok=True)
+    fd, raw = tempfile.mkstemp(dir=folder, prefix=".partial-")
+    temp = Path(raw)
+    try:
+        checksum = hashlib.sha256()
+        with os.fdopen(fd, "wb") as stream:
+            for record in records:
+                line = _encode(record) + b"\n"
+                stream.write(line)
+                checksum.update(line)
+        digest = checksum.hexdigest()
+        if expected is not None and expected != digest:
+            raise ValueError("Saved model did not reproduce its recorded prediction checksum")
+        target = _blob(result_store, digest)
+        try:
+            # Windows rename is atomic and refuses an existing destination, including on
+            # storage without hard-link support. POSIX rename would replace the winner.
+            if os.name == "nt":
+                temp.rename(target)
+            else:
+                os.link(temp, target)
+        except FileExistsError:
+            if _file_hash(target) != digest:
+                raise ValueError(f"Prediction checksum failed: {target}")
+            return digest, 0
+        return digest, target.stat().st_size
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _two_stores(training, results):
+    training = safe_child(training)
+    if results is None:
+        return training, None
+    results = safe_child(results)
+    if training.is_relative_to(results) or results.is_relative_to(training):
+        raise ValueError("Training and result stores must be separate physical directories")
+    return training, results
+
+
+def _new_bytes(directory):
+    """Only called on a single newly published unit, whose payload files are flat."""
+    return sum(safe_child(directory, p.name).stat().st_size for p in directory.iterdir() if p.is_file())
 
 
 def _rows_and_manifest(rows, cutoff):
@@ -201,7 +259,7 @@ def _units(indexed, min_dates, width):
 
 def run_methods(rows, store, *, data_version, cutoff=HARD_CUTOFF, min_train_dates=10,
                 fold_dates=5, feature_version=None, label_version=None, upstream=(),
-                methods=DEFAULT_PAIR, resource_snapshot=None):
+                methods=DEFAULT_PAIR, resource_snapshot=None, result_store=None):
     """Fit one or more methods; compatible separate invocations share samples and folds."""
     import joblib
     import numpy as np
@@ -228,28 +286,33 @@ def run_methods(rows, store, *, data_version, cutoff=HARD_CUTOFF, min_train_date
                "feature_version": feature_version, "label_version": label_version,
                "target": target, "unit": indexed[0][2]["unit"], "cutoff": cutoff_dt.isoformat(),
                "upstream": list(upstream), "rows": len(indexed)}
-    store = Path(store).resolve()
-    samples = store / "datasets" / _hash(dataset)
+    store, result_store = _two_stores(store, result_store)
+    samples = safe_child(result_store or store, "datasets", _hash(dataset))
+    new_bytes = recovered = 0
 
     def write_shared(staging):
         dest = staging / "evaluation_inputs.jsonl"
         _write_rows(dest, (r[2] for r in indexed))
         _put(staging / "manifest.json", {**dataset, "sha256": _file_hash(dest)})
 
-    _publish(samples, write_shared)
-    sample_manifest = _get(samples / "manifest.json")
-    if sample_manifest != {**dataset, "sha256": _file_hash(samples / "evaluation_inputs.jsonl")}:
+    if _publish(samples, write_shared):
+        new_bytes += _new_bytes(samples)
+    sample_manifest = _get(safe_child(samples, "manifest.json"))
+    if sample_manifest != {**dataset, "sha256": _file_hash(safe_child(samples, "evaluation_inputs.jsonl"))}:
         raise ValueError("Shared evaluation input integrity failed")
     plan = {"schema": 2, "method_params": PARAMS, "dataset": samples.name, "min_train_dates": min_train_dates,
             "fold_dates": fold_dates, "fold_count": len(units), "sklearn": sklearn.__version__,
             "numpy": np.__version__, "implementation": _file_hash(Path(__file__))}
-    run = store / "runs" / _hash(plan)
+    if result_store is not None:
+        plan["prediction_layout"] = "external_sha256"
+    run = safe_child(store, "runs", _hash(plan))
 
     def write_plan(staging):
         _put(staging / "manifest.json", plan)
 
-    _publish(run, write_plan)
-    if _get(run / "manifest.json") != plan:
+    if _publish(run, write_plan):
+        new_bytes += _new_bytes(run)
+    if _get(safe_child(run, "manifest.json")) != plan:
         raise ValueError("Incompatible run plan")
     # The maturity-sorted prefix is the only region allowed into fitting.
     mature = sorted((end, i) for i, (_, end, meta, feats) in enumerate(indexed)
@@ -278,10 +341,44 @@ def run_methods(rows, store, *, data_version, cutoff=HARD_CUTOFF, min_train_date
     representative_folds = {}
     for name in methods:
         for fold, indices in enumerate(units):
-            directory = run / name / f"fold-{fold:05d}"
+            directory = safe_child(run, name, f"fold-{fold:05d}")
             start = indexed[indices[0]][0]
+
+            def infer(model):
+                if model is None:
+                    return {}
+                possible = [i for i in indices if indexed[i][3] is not None
+                            and not indexed[i][2]["missing_reason"]]
+                if not possible:
+                    return {}
+                with threadpool_limits(limits=1):
+                    values = model.predict(np.asarray([indexed[i][3] for i in possible]))
+                return dict(zip(possible, map(float, values), strict=True))
+
+            def predictions(values):
+                for i in indices:
+                    meta = indexed[i][2]
+                    reason = meta["missing_reason"] or (
+                        "training_warmup" if fold == 0 else "insufficient_mature_training")
+                    yield {**{k: v for k, v in meta.items() if k not in (
+                               "y", "simple_baseline", "label_missing_reason", "label_available_at")},
+                           "method": name, "method_version": plan["implementation"],
+                           "label_version": label_version, "feature_version": feature_version,
+                           "fold": fold, "prediction": values.get(i),
+                           "missing_reason": "" if i in values else reason}
+
+            def recover(receipt):
+                nonlocal new_bytes, recovered
+                # _read_fold has verified the committed model checksum before reaching here.
+                model = joblib.load(safe_child(directory, "model.joblib")) if receipt["fit_count"] else None
+                _, added = _publish_predictions(result_store, predictions(infer(model)),
+                                                 expected=receipt["predictions_sha256"])
+                new_bytes += added
+                recovered += int(added > 0)
+
             if directory.exists():
-                receipt = _read_fold(directory, run.name, name, fold, check_model=True)
+                receipt, _ = _read_fold(directory, run.name, name, fold, check_model=True,
+                                        result_store=result_store, recover=recover)
                 if receipt["fit_count"]:
                     representative_folds.setdefault(name, fold)
                 reused += 1
@@ -294,7 +391,7 @@ def run_methods(rows, store, *, data_version, cutoff=HARD_CUTOFF, min_train_date
             t0 = time.perf_counter()
 
             def write_fold(staging):
-                nonlocal fit_count
+                nonlocal fit_count, new_bytes
                 before = resource_snapshot() if resource_snapshot is not None else None
                 model = None
                 fit_seconds = predict_seconds = 0.0
@@ -307,27 +404,18 @@ def run_methods(rows, store, *, data_version, cutoff=HARD_CUTOFF, min_train_date
                         model.fit(np.asarray([indexed[i][3] for i in train]),
                                   np.asarray([indexed[i][2]["y"] for i in train]))
                         fit_seconds = time.perf_counter() - fit_start
-                        possible = [i for i in indices if indexed[i][3] is not None
-                                    and not indexed[i][2]["missing_reason"]]
-                        if possible:
-                            predict_start = time.perf_counter()
-                            values.update(zip(possible, map(float, model.predict(
-                                np.asarray([indexed[i][3] for i in possible])))))
-                            predict_seconds = time.perf_counter() - predict_start
+                    predict_start = time.perf_counter()
+                    values = infer(model)
+                    predict_seconds = time.perf_counter() - predict_start
                     joblib.dump(model, staging / "model.joblib", compress=3)
-                pred_path = staging / "predictions.jsonl"
-                def predictions():
-                    for i in indices:
-                        meta = indexed[i][2]
-                        reason = meta["missing_reason"] or (
-                            "training_warmup" if fold == 0 else "insufficient_mature_training")
-                        yield {**{k: v for k, v in meta.items() if k not in (
-                                   "y", "simple_baseline", "label_missing_reason", "label_available_at")},
-                               "method": name, "method_version": plan["implementation"],
-                               "label_version": label_version, "feature_version": feature_version,
-                               "fold": fold, "prediction": values.get(i),
-                               "missing_reason": "" if i in values else reason}
-                _write_rows(pred_path, predictions())
+                if result_store is None:
+                    pred_path = staging / "predictions.jsonl"
+                    _write_rows(pred_path, predictions(values))
+                    pred_digest = _file_hash(pred_path)
+                else:
+                    # Publishing the receipt last makes it the sole completion signal.
+                    pred_digest, added = _publish_predictions(result_store, predictions(values))
+                    new_bytes += added
                 _put(staging / "receipt.json", {
                     "status": "complete", "run": run.name, "method": name, "fold": fold,
                     "params": PARAMS[name], **history, "fit_count": int(fitted),
@@ -336,27 +424,30 @@ def run_methods(rows, store, *, data_version, cutoff=HARD_CUTOFF, min_train_date
                     "job_before": before,
                     "job_after": resource_snapshot() if resource_snapshot is not None else None,
                     "validation_start": start.isoformat(),
-                    "prediction_count": len(indices), "predictions_sha256": _file_hash(pred_path),
+                    "prediction_count": len(indices), "predictions_sha256": pred_digest,
                     "model_sha256": _file_hash(staging / "model.joblib") if fitted else None,
                     "seconds": round(time.perf_counter() - t0, 6)})
 
             try:
                 published = _publish(directory, write_fold)
-                _read_fold(directory, run.name, name, fold, check_model=True)
+                _read_fold(directory, run.name, name, fold, check_model=True, result_store=result_store)
+                if published:
+                    new_bytes += _new_bytes(directory)
                 reused += int(not published)
             except Exception as error:
-                failure = run / "failures"
+                failure = safe_child(run, "failures")
                 failure.mkdir(exist_ok=True)
                 _put(failure / (uuid.uuid4().hex + ".json"),
                      {"method": name, "fold": fold, "status": "failed",
                       "error": f"{type(error).__name__}: {error}"})
                 raise
     return {"run_dir": str(run), "fit_count": fit_count, "reused_folds": reused,
-            "fold_count": len(units), "methods": list(methods), "representative_folds": representative_folds}
+            "fold_count": len(units), "methods": list(methods), "representative_folds": representative_folds,
+            "incremental_bytes": new_bytes, "recovered_prediction_files": recovered}
 
 
-def _read_fold(directory, run_id, method, fold, *, check_model=False):
-    receipt = _get(directory / "receipt.json")
+def _read_fold(directory, run_id, method, fold, *, check_model=False, result_store=None, recover=None):
+    receipt = _get(safe_child(directory, "receipt.json"))
     if (receipt["status"], receipt["run"], receipt["method"], receipt["fold"]) != (
             "complete", run_id, method, fold):
         raise ValueError(f"Invalid training receipt: {directory}")
@@ -367,26 +458,45 @@ def _read_fold(directory, run_id, method, fold, *, check_model=False):
                 ("training_features_available_through" in receipt and
                  _utc(receipt["training_features_available_through"]) > _utc(receipt["train_decisions_through"]))):
             raise ValueError(f"Training clocks are incompatible with the evaluation fold: {directory}")
-    if _file_hash(directory / "predictions.jsonl") != receipt["predictions_sha256"]:
-        raise ValueError(f"Prediction checksum failed: {directory}")
-    if check_model and receipt["model_sha256"] and _file_hash(directory / "model.joblib") != receipt["model_sha256"]:
-        raise ValueError(f"Model checksum failed: {directory}")
-    return receipt
+    if receipt["fit_count"] not in (0, 1) or bool(receipt["model_sha256"]) != bool(receipt["fit_count"]):
+        raise ValueError(f"Model checksum missing or inconsistent: {directory}")
+    if check_model and receipt["model_sha256"]:
+        model_file = safe_child(directory, "model.joblib")
+        if not model_file.is_file() or _file_hash(model_file) != receipt["model_sha256"]:
+            raise ValueError(f"Model checksum failed: {model_file}")
+    digest = receipt["predictions_sha256"]
+    pred_path = (_blob(result_store, digest) if result_store is not None
+                 else safe_child(directory, "predictions.jsonl"))
+    if not pred_path.exists() and result_store is not None:
+        if recover is None:
+            raise ValueError(f"Missing saved prediction {digest}; resume its original fit to restore it")
+        recover(receipt)
+    if _file_hash(pred_path) != digest:
+        raise ValueError(f"Prediction checksum failed: {pred_path}")
+    return receipt, pred_path
 
 
-def iter_evaluation_folds(run_dir, *, fixed_weight=0.5, methods=DEFAULT_PAIR, second_run_dir=None):
+def iter_evaluation_folds(run_dir, *, fixed_weight=0.5, methods=DEFAULT_PAIR, second_run_dir=None,
+                          result_store=None):
     """Stream a fold at a time from the two predictions and shared evaluation inputs."""
     if len(methods) != 2 or methods[0] == methods[1] or not 0 <= fixed_weight <= 1:
         raise ValueError("Expected two distinct methods and a weight between zero and one")
-    runs = [Path(run_dir).resolve(), Path(second_run_dir or run_dir).resolve()]
-    plans = [_get(path / "manifest.json") for path in runs]
+    runs = [safe_child(run_dir), safe_child(second_run_dir or run_dir)]
+    plans = [_get(safe_child(path, "manifest.json")) for path in runs]
     if plans[0] != plans[1] or any(_hash(plan) != run.name for run, plan in zip(runs, plans)):
         raise ValueError("Incompatible datasets, fold plans or implementations")
     plan = plans[0]
-    samples = runs[0].parent.parent / "datasets" / plan["dataset"]
-    manifest = _get(samples / "manifest.json")
+    if plan.get("prediction_layout") == "external_sha256":
+        if result_store is None:
+            raise ValueError("This run requires its configured external result_store")
+        for run in runs:
+            _, result_store = _two_stores(run.parent.parent, result_store)
+    else:
+        result_store = None
+    samples = safe_child(result_store or runs[0].parent.parent, "datasets", plan["dataset"])
+    manifest = _get(safe_child(samples, "manifest.json"))
     checksum = manifest.pop("sha256")
-    shared = samples / "evaluation_inputs.jsonl"
+    shared = safe_child(samples, "evaluation_inputs.jsonl")
     if _hash(manifest) != samples.name or _file_hash(shared) != checksum:
         raise ValueError("Shared evaluation input integrity failed")
     metadata = iter(_read_rows(shared))
@@ -406,9 +516,9 @@ def iter_evaluation_folds(run_dir, *, fixed_weight=0.5, methods=DEFAULT_PAIR, se
         predictions = []
         receipts = []
         for run, method in zip(runs, methods):
-            directory = run / method / f"fold-{fold:05d}"
-            receipt = _read_fold(directory, run.name, method, fold)
-            predictions.append(_read_rows(directory / "predictions.jsonl"))
+            directory = safe_child(run, method, f"fold-{fold:05d}")
+            receipt, pred_path = _read_fold(directory, run.name, method, fold, result_store=result_store)
+            predictions.append(_read_rows(pred_path))
             receipts.append(receipt)
         if receipts[0]["validation_start"] != receipts[1]["validation_start"]:
             raise ValueError("Misaligned validation starts")
@@ -476,12 +586,13 @@ def iter_evaluation_folds(run_dir, *, fixed_weight=0.5, methods=DEFAULT_PAIR, se
         raise ValueError("Incomplete OOF universe")
 
 
-def evaluate_methods(run_dir, *, fixed_weight=0.5, methods=DEFAULT_PAIR, second_run_dir=None):
+def evaluate_methods(run_dir, *, fixed_weight=0.5, methods=DEFAULT_PAIR, second_run_dir=None,
+                     result_store=None):
     """Collect four strategy tables; iter_evaluation_folds also supports bounded-memory consumers."""
     result = {name: [] for name in ("A", "B", "equal", "learned")}
     weights = []
     for fold in iter_evaluation_folds(run_dir, fixed_weight=fixed_weight, methods=methods,
-                                      second_run_dir=second_run_dir):
+                                      second_run_dir=second_run_dir, result_store=result_store):
         weights.append(fold["weight"])
         for name, rows in fold["predictions"].items():
             result[name].extend(rows)

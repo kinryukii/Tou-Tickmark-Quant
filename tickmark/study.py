@@ -51,13 +51,15 @@ def track(scope, stage, spec, *, planned_fit=None, weight=None):
             classification = "revised_development" if prior or legacy else "registered_initial_development"
         elif stage == "evaluation":
             # A report is eligible for the registered comparison only on the exact saved fit.
-            eligible = db.execute("""SELECT d.classification, a.result, d.spec
-                FROM designs d JOIN attempts a ON d.id=a.design_id
-                WHERE d.id=? AND d.stage='fit' AND a.status='completed'""", (planned_fit,)) if planned_fit else ()
-            exact_initial = any(cl == "registered_initial_development"
-                                and result == storage.encode(spec["fit_identity"]).decode()
-                                and storage.digest(json.loads(registered)["protocol"]) == spec["protocol_id"]
-                                for cl, result, registered in eligible)
+            # Close the cursor even when the first of several attempts matches. An unfinished
+            # SQLite read statement can keep a shared lock after its connection is closed.
+            with closing(db.execute("""SELECT d.spec FROM designs d JOIN attempts a ON d.id=a.design_id
+                    WHERE d.id=? AND d.stage='fit' AND d.classification='registered_initial_development'
+                    AND a.status='completed' AND a.result=? LIMIT 1""",
+                    (planned_fit, storage.encode(spec["fit_identity"]).decode()))) as eligible:
+                registered = eligible.fetchone()
+            exact_initial = (registered is not None and
+                             storage.digest(json.loads(registered[0])["protocol"]) == spec["protocol_id"])
             classification = ("registered_development_comparison"
                               if exact_initial and weight == PLANNED_FIXED_WEIGHT
                               else "exploratory_development")
