@@ -29,6 +29,21 @@ class OpeningVolumeTests(unittest.TestCase):
         self.enterContext(patch.object(volume, "provenance", return_value={}))
         self.enterContext(patch.object(volume, "_sources", return_value=self.tasks))
 
+    def test_additional_minutes_do_not_override_or_sum(self):
+        req = ("q", self.at, 10)
+        bar = (10,11,9,10,200)
+        extra = self.at,bar,"archive"
+        item, _ = volume._select({},req,extra)
+        self.assertEqual(item["volume"],200)
+        self.assertTrue(item["supplemental_volume"])
+        current = {"syncster":[((10,11,9,10,120),"original")]}
+        self.assertEqual(volume._select(current,req,extra)[0]["volume"],120)
+        conflicting = {"finnhub_archive":[(bar,"one"),(bar,"two")]}
+        self.assertIsNone(volume._select(conflicting,req,extra)[0])
+        self.assertIsNone(volume._select({},("q",self.at,100),extra)[0])
+        with self.assertRaises(ValueError):
+            volume._select({},req,(self.at+timedelta(minutes=1),bar,"wrong"))
+
     def project_bars(self, rows, key="cusip"):
         pq.write_table(pa.Table.from_pylist(rows), self.path, row_group_size=1)
         self.tasks[self.path.name] = (self.day, self.day, key, "A", storage.file_hash(self.path),

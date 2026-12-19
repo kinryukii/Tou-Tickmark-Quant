@@ -217,6 +217,113 @@ def join(project, ref, base, selected, raw):
                           overlap_differed_by_more_than_one_cent=differed)
 
 
+def _rename_identity(project, record):
+    """Use the new symbol only as an archive locator. The CUSIP and dated native symbols are authoritative."""
+    from . import t7_supplement as old
+    from pathlib import Path
+    import pyarrow.parquet as pq
+    from urllib.parse import urlparse
+    req = old._plan(record["asset"])
+    source = old.source
+    base = source._protocol(project,old.expand.BASE)
+    spec = source.inputs.protocol(project.data,"historical-daily",base["daily"])
+    if (spec["policy"]["cutoff_exclusive"]!=req["cutoff"] or record["scope"]!="development"
+            or record["same_cusip"] is not True or not record["announced"]<record["effective"]<req["cutoff"]
+            or record["before"]==record["after"] or not urlparse(record["issuer_url"]).hostname
+            or not record["issuer_url"].startswith("https://") or
+            any(not source.SYMBOL.fullmatch(record[k]) for k in ("before","after"))):
+        raise ValueError("Invalid issuer rename terms")
+    check = {}
+    for part in spec["parts"]:
+        if part["kind"]!="native":
+            continue
+        path = safe_child(project.data,*Path(part["path"]).parts)
+        if (not part["first"]<=part["last"]<req["cutoff"] or source._bounds(path,"date")!=(part["first"],part["last"])
+                or storage.file_hash(path)!=part["sha256"]):
+            raise ValueError("Unbounded native ticker information")
+        cols = ["date","cusip","traded_cusip","traded_ticker","full_session_within_disclosure_window"]
+        for batch in pq.ParquetFile(path).iter_batches(columns=cols,batch_size=8192,use_threads=False):
+            for dt,a,trade,name,visible in zip(*(c.to_pylist() for c in batch.columns)):
+                if not visible or a!=trade:
+                    continue
+                d = str(dt)[:10]
+                expected = record["before"] if d<record["effective"] else record["after"]
+                if a==record["asset"]:
+                    if name!=expected:
+                        raise ValueError("Unexpected historical ticker")
+                    check[d]=name
+                elif name==expected:
+                    raise ValueError("Reused historical symbol")
+    if set(check.values())!={record["before"],record["after"]}:
+        raise ValueError("Both historical ticker intervals are required")
+    return dict(req,stage="t7-theory-issuer-rename-v1", rename=record, daily=base["daily"],
+                identities=storage.digest(check), reader=storage.file_hash(__file__))
+
+
+def acquire_renamed(project, plan):
+    from . import t7_supplement as old
+    if plan!=_rename_identity(project,plan["rename"]):
+        raise ValueError("Ticker registration changed")
+    key = storage.digest(plan)
+    reg, root = old._paths(project,key)
+    storage.publish(reg,lambda tmp:storage.write(tmp/"protocol.json",plan))
+    if storage.read(reg/"protocol.json")!=plan:
+        raise ValueError("Changed registered symbol evidence")
+    item = dict(cusip=plan["asset"],symbol=plan["rename"]["after"])
+    with study.track(project.scope("training","development"),"fit",dict(protocol=plan)) as tr:
+        latest = old.source._supply(project,root,key,item)
+        if latest["status"]=="ok":
+            binding = dict(protocol=key, receipt=storage.digest(latest))
+            if not (reg/"release.json").exists():
+                storage.atomic_write(reg/"release.json",binding)
+            if storage.read(reg/"release.json")!=binding:
+                raise ValueError("Conflicting ticker archive")
+        tr.result = dict(fit_count=0,status=latest["status"],protocol=key,rows=latest.get("rows"))
+        return tr.result
+
+
+def _renamed(project,key):
+    from . import t7_supplement as old
+    reg,folder = old._paths(project,key)
+    plan = storage.read(safe_child(reg,"protocol.json"))
+    if (storage.digest(plan)!=key or plan["stage"]!="t7-theory-issuer-rename-v1"
+            or plan["reader"]!=storage.file_hash(__file__) or plan["scope"]!="development"
+            or plan["cutoff"]!=data.HARD_STOP or plan["formal_test"] is not False
+            or plan["implementation"]!=old._plan(plan["asset"])["implementation"]):
+        raise ValueError("Invalid issuer rename registration")
+    dst = safe_child(folder,"assets",plan["asset"])
+    receipt = storage.read(safe_child(dst,"receipt.json"))
+    if (receipt["protocol"]!=key or receipt["status"]!="ok" or receipt["cusip"]!=plan["asset"]
+            or receipt["symbol"]!=plan["rename"]["after"] or
+            storage.read(safe_child(reg,"release.json"))!=dict(protocol=key,receipt=storage.digest(receipt))):
+        raise ValueError("Incorrect issuer receipt")
+    table = old._verified_table(safe_child(dst,"daily.parquet"),receipt["first"],receipt["last"],
+                                receipt["rows"],receipt["sha256"])
+    return plan,receipt,table
+
+
+def describe_renamed(project,key):
+    plan,r,_ = _renamed(project,key)
+    return dict(protocol=key,receipt=storage.digest(r),scope="development",cutoff=plan["cutoff"],
+                evidence=r["sha256"],first=r["first"],last=r["last"],rows=r["rows"],execution_admission=False)
+
+
+def renamed_records(project,key):
+    from . import t7_supplement as old
+    plan,r,table = _renamed(project,key)
+    if plan!=_rename_identity(project,plan["rename"]):
+        raise ValueError("Changed historical issuer identity")
+    prior = ""
+    for batch in table.iter_batches(columns=old.source.eod.FIELDS,batch_size=1024,use_threads=False):
+        for row in batch.to_pylist():
+            d = row["session"]
+            if not prior<d or not r["first"]<=d<=r["last"]:
+                raise ValueError("Out-of-order issuer archive")
+            prior = d
+            yield dict(row,cusip=r["cusip"],symbol=plan["rename"]["before" if d<plan["rename"]["effective"]
+                                                            else "after"],evidence=r["sha256"])
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--inventory",required=True,type=int)

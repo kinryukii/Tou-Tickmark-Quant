@@ -179,7 +179,71 @@ def _choose(candidates, anchor):
     return None, reason
 
 
-def attach(project, cutoff, sessions, timeline, panel):
+def _archive(project, ref, daily):
+    """Use immutable monthly manifests, never a directory listing or a vendor fallback at replay."""
+    from . import t7_minute_repair as source
+    import re
+    if not re.fullmatch("[a-f0-9]{64}/[a-f0-9]{64}", ref):
+        raise ValueError("Invalid minute supplement reference")
+    key, release = ref.split("/")
+    reg = project.path("training","development","t7","protocols",key)
+    root = source._root(project,key)
+    design = storage.read(safe_child(reg,"protocol.json"))
+    manifest = storage.read(safe_child(root,"releases",release,"manifest.json"))
+    if (storage.digest(design)!=key or storage.digest(manifest)!=release or manifest["protocol"]!=key
+            or design["daily"]!=daily or design!=source._design(project,design["parent"])
+            or not manifest["parts"] or any(not re.fullmatch(r"202[1-5]-(0[1-9]|1[0-2])",m)
+                                            for m in manifest["parts"])):
+        raise ValueError("Unregistered or out-of-scope opening supplement")
+    return reg, root, design, manifest
+
+
+def supplement(project, ref, daily):
+    _, _, design, manifest = _archive(project,ref,daily)
+    return dict(source=ref, parent=design["parent"], daily=daily, months=len(manifest["parts"]),
+                rows=sum(x["rows"] for x in manifest["parts"].values()), execution_admission=False)
+
+
+def _additional(project, binding):
+    reg, root, design, manifest = _archive(project,binding["source"],binding["daily"])
+    windows = storage.read(safe_child(reg,"windows.json"))
+    if storage.digest(windows["windows"])!=windows["identity"]:
+        raise ValueError("Missing opening commitments")
+    observations = {}
+    for m, part in manifest["parts"].items():
+        path = safe_child(root,m,"bars.json")
+        if storage.file_hash(path)!=part["sha256"]:
+            raise ValueError("Altered historical minute archive")
+        batch = storage.read(path)
+        tasks = windows["windows"][m]
+        if (batch["month"]!=m or batch["windows"]!=storage.digest(tasks)
+                or batch["design"]!=manifest["protocol"] or len(batch["values"])!=part["rows"]
+                or batch["source"]["url"]!=design["provider"]+m+".parquet"):
+            raise ValueError("Different requested historical window")
+        requested = {(at,asset) for at,_,asset in tasks}
+        for at, asset, bar in batch["values"]:
+            key = (asset,at[:10])
+            if at[:7]!=m or (at,asset) not in requested or key in observations or len(bar)!=5:
+                raise ValueError("Unmatched archive opening")
+            observations[key] = replay._utc(at), bar, part["sha256"]
+    return observations
+
+
+def _select(candidates, request, extra):
+    """The same scale test applies to both feeds. Never overwrite a present Finnhub observation."""
+    _, at, anchor = request
+    item, reason = _choose(candidates,anchor)
+    if not item and extra and not candidates.get("finnhub_archive"):
+        stamp, bar, proof = extra
+        if stamp != at:
+            raise ValueError("Unexpected minute in opening supplement")
+        item, reason = _choose({"finnhub_archive":[(bar,proof)]},anchor)
+        if item:
+            item["supplemental_volume"] = True
+    return item, reason
+
+
+def attach(project, cutoff, sessions, timeline, panel, *, archive=None):
     """Project once per T7 release. The verified M4 tape is also the reusable cache."""
     meta = provenance(project, cutoff)
     needed, gaps = _requests(sessions, timeline, panel, cutoff)
@@ -198,14 +262,17 @@ def attach(project, cutoff, sessions, timeline, panel):
         proofs[rel], observations = _read(path, task, targets)
         for pair, vendor, values in observations:
             matches[pair][vendor].append((values, proofs[rel]))
+    additions = _additional(project,archive) if archive else {}
+    supplemental = 0
     output = []
     for row in timeline:
         pair = row["asset"], replay._utc(row["at"]).date().isoformat()
         if row["kind"] == "open" and pair in needed:
-            item, reason = _choose(matches[pair], needed[pair][2])
+            item, reason = _select(matches[pair], needed[pair], additions.get(pair))
             if item:
                 row = dict(row, **item, volume_admission=False)
                 volume_sources[item["volume_source"]] += 1
+                supplemental += bool(item.get("supplemental_volume"))
             else:
                 gaps[reason] += 1
         output.append(row)
@@ -214,4 +281,5 @@ def attach(project, cutoff, sessions, timeline, panel):
                         files=len(proofs), bytes_scanned=sum(tasks[k][5][0] for k in proofs),
                         source_digest=storage.digest(proofs), by_source=dict(volume_sources),
                         covered=volume_sources.total(), gaps=dict(gaps), missing=gaps.total(),
+                        supplemental_covered=supplemental, supplemental_source=archive,
                         opening_events=volume_sources.total() + gaps.total())

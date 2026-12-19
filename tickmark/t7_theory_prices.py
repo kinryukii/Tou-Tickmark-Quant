@@ -40,6 +40,14 @@ def _sources(project, cutoff):
     return base, cash, native
 
 
+def _supplement(project, key, *, rows=False):
+    if key.startswith("rename-"):
+        from . import t7_day_quotes as q
+        return (q.renamed_records if rows else q.describe_renamed)(project,key[7:])
+    from . import t7_supplement
+    return (t7_supplement.records if rows else t7_supplement.describe)(project,key)
+
+
 def _keys(supplemental):
     if supplemental is None:
         return []
@@ -49,7 +57,7 @@ def _keys(supplemental):
     return keys
 
 
-def provenance(project, cutoff, *, supplemental=None, repair=False, day_quotes=None):
+def provenance(project, cutoff, *, supplemental=None, repair=False, day_quotes=None, minute_quotes=None):
     """Read only protocols, archive receipts and implementation identities."""
     base, _, parts = _sources(project, cutoff)
     price = safe_child(project.data, "T5", "price-source", t5_v4_expand.NEW, "manifest.json")
@@ -70,8 +78,7 @@ def provenance(project, cutoff, *, supplemental=None, repair=False, day_quotes=N
                 implementation={m.__name__: storage.file_hash(m.__file__) for m in
                                 (inputs, anchors, extra, t5_data, t5_history_daily, history, supply)})
     if supplemental is not None:
-        from . import t7_supplement
-        result["supplemental"] = [t7_supplement.describe(project, key) for key in _keys(supplemental)]
+        result["supplemental"] = [_supplement(project, key) for key in _keys(supplemental)]
     if day_quotes:
         from . import t7_day_quotes
         if not repair:
@@ -79,6 +86,11 @@ def provenance(project, cutoff, *, supplemental=None, repair=False, day_quotes=N
         plan, receipt = t7_day_quotes.describe(project, day_quotes, base["daily"])
         result["additional_quotes"] = dict(source=day_quotes, provider=plan["provider"],
                                            files=len(receipt["quotes"]), missing=receipt["missing"])
+    if minute_quotes:
+        from . import t7_open_volume
+        if not repair:
+            raise ValueError("Minute evidence requires repair mode")
+        result["minute_quotes"] = t7_open_volume.supplement(project, minute_quotes, base["daily"])
     if repair:
         from . import t7_action_repair, t7_open_volume
         result.update(schema="t7-theory-repair-v1", execution_model=account.VOLUME_CAPPED,
@@ -231,9 +243,9 @@ def _witnesses(project, registrations, selected, base, additional):
     return raw
 
 
-def build(project, cutoff, requests, *, supplemental=None, repair=False, day_quotes=None):
+def build(project, cutoff, requests, *, supplemental=None, repair=False, day_quotes=None, minute_quotes=None):
     """Project only already nominated assets. No future quote changes the slate."""
-    options = dict(supplemental=supplemental, repair=repair, day_quotes=day_quotes)
+    options = dict(supplemental=supplemental, repair=repair, day_quotes=day_quotes, minute_quotes=minute_quotes)
     source = provenance(project, cutoff, **options)
     base, cash, _ = _sources(project, cutoff)
     ref = base["calendar"]
@@ -247,8 +259,7 @@ def build(project, cutoff, requests, *, supplemental=None, repair=False, day_quo
         raise ValueError("Raw witness registrations changed during price preparation")
     additional = ()
     if supplemental is not None:
-        from . import t7_supplement
-        additional = chain.from_iterable(t7_supplement.records(project, k) for k in _keys(supplemental))
+        additional = chain.from_iterable(_supplement(project, k, rows=True) for k in _keys(supplemental))
     raw = _witnesses(project, registrations, selected, extra.records(project, source["price_source"]), additional)
     features = SimpleNamespace(sessions=sessions, limit=cutoff, source_ids={"daily": base["daily"]})
     supplements = cash["action_supplements"]
@@ -277,7 +288,8 @@ def build(project, cutoff, requests, *, supplemental=None, repair=False, day_quo
                 old = coverage["action_gaps"].get(day, [])
                 coverage["action_gaps"][day] = sorted(unresolved.union(old))
         coverage["corporate_actions"] = evidence
-        tape, coverage["volume"] = t7_open_volume.attach(project, cutoff, sessions, tape, panel)
+        tape, coverage["volume"] = t7_open_volume.attach(
+            project, cutoff, sessions, tape, panel, archive=source.get("minute_quotes"))
         print("opening windows", coverage["volume"]["covered"], "missing", coverage["volume"]["missing"], flush=True)
     if provenance(project, cutoff, **options) != source:
         raise ValueError("Development source changed while projecting scheduled prices")

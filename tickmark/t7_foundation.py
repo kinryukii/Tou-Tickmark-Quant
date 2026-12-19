@@ -28,7 +28,7 @@ def policy():
                 hold_sessions=5, stop_loss="0.10", cooldown=5, rebalance=False, max_grid=256)
 
 
-def _protocol(project, key, supplemental=None, *, repair=False, day_quotes=None):
+def _protocol(project, key, supplemental=None, *, repair=False, day_quotes=None, minute_quotes=None):
     from . import t7_theory_prices as prices
     spec = storage.read(safe_child(t3_backtest.plan_root(project, key), "plan.json"))
     rc = storage.read(safe_child(signals.folder(project, key), "receipt.json"))
@@ -46,7 +46,8 @@ def _protocol(project, key, supplemental=None, *, repair=False, day_quotes=None)
             or not rc["first"] <= rc["last"] < limit or rc["days"] != spec["inputs"]["oof_sessions"]
             or (rc["first"],rc["last"]) != (spec["inputs"]["first_clock"],spec["inputs"]["last_clock"])):
         raise ValueError("Frozen OOF identity, producer, cutoff or calendar mismatch")
-    source = prices.provenance(project, limit, supplemental=supplemental, repair=repair, day_quotes=day_quotes)
+    source = prices.provenance(project, limit, supplemental=supplemental, repair=repair,
+                               day_quotes=day_quotes, minute_quotes=minute_quotes)
     if not source["start_day"] <= source["last_day"] < limit:
         raise ValueError("Supply is not bounded by the development cutoff")
     return dict(target="T7", operation="theory-v1-inputs", cutoff=limit, scope=SCOPE,
@@ -54,7 +55,7 @@ def _protocol(project, key, supplemental=None, *, repair=False, day_quotes=None)
                 initial_cash=pipeline.CONFIG["initial_cash_usd"], account=ACCOUNT, policy=policy(),
                 budget=BUDGET, top=NAMES, t5=t7_theory.HOLDING, t6=t7_theory.STOP,
                 t4=t8_portfolio.SIMPLE["T4"], comparison=list(t7_position.THEORY_VARIANTS),
-                model=source["execution_model"], repair=repair, day_quotes=day_quotes,
+                model=source["execution_model"], repair=repair, day_quotes=day_quotes, minute_quotes=minute_quotes,
                 costs={k:t7_position.POSITION_COSTS[k] for k in COSTS},
                 objective="minimize target deviation in USD plus reference friction, then turnover",
                 eligibility="all four primary slates, no replacements for missing or nonpositive nominations",
@@ -183,7 +184,7 @@ def _prepare(project, protocol):
                 requests = _requests(project,protocol)
                 print("nominations",len(requests),requests[0]["as_of"],requests[-1]["as_of"],flush=True)
                 options = dict(supplemental=protocol["supplemental"], repair=protocol["repair"],
-                               day_quotes=protocol["day_quotes"])
+                               day_quotes=protocol["day_quotes"], minute_quotes=protocol["minute_quotes"])
                 tape, coverage = prices.build(project, protocol["cutoff"], requests, **options)
                 if prices.provenance(project, protocol["cutoff"], **options) != protocol["price_source"]:
                     raise ValueError("Price supply changed during projection")
@@ -292,13 +293,15 @@ def main():
     parser.add_argument("--supplemental",action="append",help="Repeat for each frozen T7 raw USD supplement")
     parser.add_argument("--repair",action="store_true",help="Reconcile actions and use historical opening-minute volume")
     parser.add_argument("--day-quotes",help="Bounded original day bars, protocol/release")
+    parser.add_argument("--minute-quotes",help="Bounded opening-minute evidence, protocol/release")
     opts = parser.parse_args()
     project = pipeline.LAYOUT
     sources = opts.supplemental or []
     if len(set(sources)) != len(sources):
         parser.error("Duplicate T7 supplemental price release")
     extra = sorted(sources) if len(sources)>1 else next(iter(sources),None)
-    protocol = _protocol(project,opts.plan,extra,repair=opts.repair,day_quotes=opts.day_quotes)
+    protocol = _protocol(project,opts.plan,extra,repair=opts.repair,day_quotes=opts.day_quotes,
+                         minute_quotes=opts.minute_quotes)
     print("input identity",storage.digest(protocol),protocol["price_source"]["start_day"],
           protocol["price_source"]["last_day"],"costs",COSTS,flush=True)
     if opts.action == "check":
