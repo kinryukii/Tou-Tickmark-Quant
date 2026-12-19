@@ -46,8 +46,13 @@ def track(scope, stage, spec, *, planned_fit=None, weight=None):
         if existing:
             classification = existing[0]
         elif stage == "fit":
-            prior = db.execute("SELECT 1 FROM designs LIMIT 1").fetchone()
-            legacy = any((scope / p).exists() for p in ("models/runs", "reports", "last_fit.json"))
+            # Historical rows and pre-registry outputs in these locations belong to daily T3.
+            target = spec.get("protocol", {}).get("target", "T3")
+            prior = db.execute("""SELECT 1 FROM designs
+                WHERE COALESCE(json_extract(spec, '$.protocol.target'), 'T3')=? LIMIT 1""",
+                               (target,)).fetchone()
+            legacy = target == "T3" and any((scope / p).exists() for p in
+                                             ("models/runs", "reports", "last_fit.json"))
             classification = "revised_development" if prior or legacy else "registered_initial_development"
         elif stage == "evaluation":
             # A report is eligible for the registered comparison only on the exact saved fit.

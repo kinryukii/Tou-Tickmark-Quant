@@ -13,6 +13,25 @@ ROOT_FILES = {
     ".githooks/pre-commit", ".githooks/pre-push", ".github/workflows/source-tree.yml",
     "config/project.json", "docs/data-contract.md", "docs/target-contracts.md",
 }
+# Only reviewed T4 native kernels belong here. Other .cpp paths stay excluded.
+NATIVE_SOURCES = {
+    "tickmark/t4_tech_r20.cpp", "tickmark/t4_tech_r23.cpp",
+    "tickmark/t4_tech_r24.cpp", "tickmark/t4_tech_r27.cpp",
+    "tickmark/t4_v3_calibration.cpp", "tickmark/t4_v3_child.cpp",
+    "tickmark/t4_v3_compact.cpp", "tickmark/t4_v3_cross.cpp",
+    "tickmark/t4_v3_fast103.cpp", "tickmark/t4_v3_fast111.cpp",
+    "tickmark/t4_v3_fast114.cpp", "tickmark/t4_v3_fast144.cpp",
+    "tickmark/t4_v3_fast27.cpp", "tickmark/t4_v3_fast29.cpp",
+    "tickmark/t4_v3_fast84.cpp", "tickmark/t4_v3_fast85.cpp",
+    "tickmark/t4_v3_fast86.cpp", "tickmark/t4_v3_fast87.cpp",
+    "tickmark/t4_v3_fast88.cpp", "tickmark/t4_v3_fast89.cpp",
+    "tickmark/t4_v3_fast9.cpp", "tickmark/t4_v3_fast90.cpp",
+    "tickmark/t4_v3_fast93.cpp", "tickmark/t4_v3_kernel.cpp",
+    "tickmark/t4_v3_reduce.cpp", "tickmark/t4_v3_resample.cpp",
+    "tickmark/t4_v3_rowindex.cpp", "tickmark/t4_v3_simd.cpp",
+    "tickmark/t4_v3_stop.cpp", "tickmark/t4_v3_strips.cpp",
+    "tickmark/t4_v3_upper.cpp", "tickmark/t4_wide_native.cpp",
+}
 # Add a reviewed design document to this inventory when the project adopts it.
 BRIEF = re.compile(r"docs/brief-v[0-9]+(?:\.[0-9]+)+\.md\Z")
 REGULAR_MODES = {b"100644", b"100755"}
@@ -28,7 +47,7 @@ BINARY_START = (b"PAR1", b"ARROW1", b"PK\x03\x04", b"SQLite format 3\x00",
 
 
 def allowed_path(path):
-    if path in ROOT_FILES or BRIEF.fullmatch(path):
+    if path in ROOT_FILES or path in NATIVE_SOURCES or BRIEF.fullmatch(path):
         return True
     p = PurePosixPath(path)
     return (len(p.parts) >= 2 and p.parts[0] in {"tickmark", "tests", "tools"}

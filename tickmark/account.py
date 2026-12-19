@@ -7,6 +7,9 @@ D = Decimal
 ZERO = D(0)
 ONE = D(1)
 BPS = D(10000)
+VOLUME_CAPPED = "volume_capped"
+PRICE_ONLY = "price_only"
+EXECUTION_MODELS = (VOLUME_CAPPED, PRICE_ONLY)
 COST_SCENARIOS = {
     "normal": {"slippage_bps": "5", "fee_bps": "1"},
     "high": {"slippage_bps": "20", "fee_bps": "2"},
@@ -32,16 +35,20 @@ def lot_floor(quantity, step):
     return (quantity / step).to_integral_value(rounding=ROUND_FLOOR) * step
 
 
-def sleeve_budgets(scores, budget, sectors=None):
-    """Equal positive-score sleeves, optionally with fixed equal budgets across eligible sectors."""
+def sleeve_budgets(scores, budget, sectors=None, *, direction_budgets=None):
+    """Allocate within each direction. Unfunded or empty directions leave their dollars in cash."""
     budget = number(budget)
+    if direction_budgets is not None:
+        if sectors is None or sum((number(x) for x in direction_budgets.values()), ZERO) > budget:
+            raise ValueError("Direction weights require a mapping and cannot exceed the parent budget")
     if sectors is not None:
         groups = {}
         for asset, score in scores.items():
             groups.setdefault(sectors[asset], {})[asset] = score
         result = {}
-        for members in groups.values():
-            result.update(sleeve_budgets(members, budget / len(groups)))
+        for key, members in groups.items():
+            quota = budget / len(groups) if direction_budgets is None else direction_budgets.get(key, ZERO)
+            result.update(sleeve_budgets(members, quota))
         return result
     selected = set()
     for asset, score in scores.items():
@@ -120,6 +127,33 @@ class Account:
         return sum((order.open_quantity for order in self._open_orders.get(asset, {}).values()
                     if order.side == side), ZERO)
 
+    @property
+    def committed_buys(self):
+        """Open buy principal, excluding fees already included in the cash reserve."""
+        return sum((o.open_quantity * o.limit_price for group in self._open_orders.values()
+                    for o in group.values() if o.side == "buy"), ZERO)
+
+    @property
+    def working_assets(self):
+        return tuple(self._open_orders)
+
+    def feasible_order(self, asset, target, limit_price, fee_bps=0, precision="0.000001", *,
+                       available_cash=None, quantity_limit=None):
+        """Return a funded side and quantity without reserving cash or creating an order."""
+        target, limit_price, fee_bps = number(target), positive(limit_price), number(fee_bps)
+        buying, selling = self.working(asset, "buy"), self.working(asset, "sell")
+        delta = target - (self.positions.get(asset, ZERO) + buying - selling)
+        if delta == 0 or (delta < 0 and buying) or (delta > 0 and selling):
+            return None, ZERO
+        side = "buy" if delta > 0 else "sell"
+        quantity = abs(delta)
+        if side == "buy":
+            cash = self.available_cash if available_cash is None else min(self.available_cash, number(available_cash))
+            quantity = min(quantity, cash / (limit_price * (ONE + fee_bps / BPS)))
+        if quantity_limit is not None:
+            quantity = min(quantity, number(quantity_limit))
+        return side, lot_floor(quantity, precision)
+
     def _close_if_done(self, order_id, order):
         group = self._open_orders.get(order.asset)
         if group is not None and not order.open_quantity:
@@ -137,15 +171,7 @@ class Account:
                     or number(existing["fee_bps"]) != fee_bps):
                 raise ValueError("conflicting order ID")
             return dict(existing)
-        buying, selling = self.working(asset, "buy"), self.working(asset, "sell")
-        delta = target - (self.positions.get(asset, ZERO) + buying - selling)
-        if delta == 0 or (delta < 0 and buying) or (delta > 0 and selling):
-            return None
-        side = "buy" if delta > 0 else "sell"
-        quantity = abs(delta)
-        if side == "buy":
-            quantity = min(quantity, self.available_cash / (limit_price * (ONE + fee_bps / BPS)))
-        quantity = lot_floor(quantity, precision)
+        side, quantity = self.feasible_order(asset, target, limit_price, fee_bps, precision)
         if not quantity:
             return None
         event = dict(id=order_id, type="order", asset=asset, side=side, target=str(target),
@@ -155,10 +181,17 @@ class Account:
 
     def simulate_fill(self, fill_id, order_id, reference_price, volume, year, *,
                       participation="0.1", slippage_bps="5", fee_bps="1", precision="0.000001",
-                      window_id=None):
-        """A shared window ID caps all orders against one asset's observed window volume."""
+                      window_id=None, execution_model=VOLUME_CAPPED):
+        """Simulate a fill at the quoted price and apply any measured window capacity."""
+        if execution_model not in EXECUTION_MODELS:
+            raise ValueError("unknown fill execution model")
+        price_only = execution_model == PRICE_ONLY
+        if price_only and (volume is not None or window_id is not None):
+            raise ValueError("price-only fills cannot carry observed volume or a capacity window")
         existing = self._journal.get(fill_id)
-        reference, volume = positive(reference_price), number(volume)
+        reference = positive(reference_price)
+        if not price_only:
+            volume = number(volume)
         rate, slip, fee = number(participation), number(slippage_bps), number(fee_bps)
         if rate > ONE or slip >= BPS:
             raise ValueError("invalid participation or slippage")
@@ -170,16 +203,20 @@ class Account:
                     or number(existing["reference_price"]) != reference
                     or number(existing["price"]) != price or int(existing["year"]) != int(year)
                     or number(existing["fee"]) != number(existing["quantity"]) * price * fee / BPS
+                    or existing.get("execution_model", VOLUME_CAPPED) != execution_model
                     or existing.get("window_id") != window_id
                     or (window_id is not None and (number(existing["market_volume"]) != volume
                         or number(existing["participation"]) != rate))
-                    or number(existing["quantity"]) > lot_floor(volume * rate, precision)):
+                    or (not price_only and number(existing["quantity"]) > lot_floor(volume * rate, precision))):
                 raise ValueError("conflicting fill ID")
             return dict(existing)
         if (price - order.limit_price) * sign > ZERO:
             return None
-        capacity = self._window_capacity(order.asset, window_id, volume, rate)
-        quantity = min(order.open_quantity, lot_floor(capacity, precision))
+        if price_only:
+            quantity = lot_floor(order.open_quantity, precision)
+        else:
+            capacity = self._window_capacity(order.asset, window_id, volume, rate)
+            quantity = min(order.open_quantity, lot_floor(capacity, precision))
         if order.side == "buy" and price * (ONE + fee / BPS) > order.limit_price * (ONE + order.fee_bps / BPS):
             extra = price * (ONE + fee / BPS) - order.limit_price * (ONE + order.fee_bps / BPS)
             quantity = min(quantity, lot_floor(self.available_cash / extra, precision))
@@ -188,7 +225,9 @@ class Account:
         event = dict(id=fill_id, type="fill", order_id=order_id, quantity=str(quantity),
                      price=str(price), reference_price=str(reference), fee=str(quantity * price * fee / BPS),
                      year=int(year))
-        if window_id is not None:
+        if price_only:
+            event["execution_model"] = PRICE_ONLY
+        elif window_id is not None:
             event.update(window_id=window_id, market_volume=str(volume), participation=str(rate))
         self.apply(event)
         return event

@@ -54,6 +54,11 @@ class DataContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as empty:
             self.assertEqual(data.preflight(empty)["status"], "waiting_for_data")
 
+    def test_separated_duplicate_price_vintage_is_rejected(self):
+        root = self.changed("prices", lambda rows: rows + [dict(rows[0])])
+        with self.assertRaisesRegex(ValueError, "duplicate vintage"):
+            data.prepare_t3(root)
+
     def test_chunk_and_calendar_reference(self):
         other = data.build_t3(self.base, block_size=1)
         self.assertEqual(other, self.rows)

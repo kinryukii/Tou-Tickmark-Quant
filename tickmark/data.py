@@ -9,6 +9,8 @@ import tempfile
 import os
 from collections import defaultdict
 from datetime import date, timedelta
+from functools import lru_cache
+from itertools import pairwise
 from pathlib import Path
 
 from .labels import number, positive, t3_return, timestamp, total_return
@@ -65,14 +67,14 @@ def _check_location(path, part, limit):
                 raise ValueError("physical year is forbidden or not split at the earlier freeze: " + part["path"])
 
 
-def _manifest(root, cutoff):
+def _manifest(root, cutoff, *, declaration=None):
     cutoff = _day(cutoff)
     if cutoff > HARD_STOP:
         raise ValueError("development read boundary exceeds 2026-01-01")
     manifest_path = root / MANIFEST
     if not manifest_path.resolve().is_relative_to(root):
         raise ValueError("manifest outside root")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    manifest = declaration if declaration is not None else json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     if manifest["schema"] != 1 or manifest["kind"] not in ("real", "synthetic"):
         raise ValueError("unsupported delivery")
     limit = min(cutoff, _day(manifest["exclusive_cutoff"]), HARD_STOP)
@@ -144,8 +146,9 @@ COLUMNS = {
 COLUMNS = {role: fields.split() for role, fields in COLUMNS.items()}
 
 
-def _rows(path, part):
-    fields = COLUMNS[part["role"]]
+def _rows(path, part, fields=None):
+    if fields is None:
+        fields = COLUMNS[part["role"]]
     with path.open("rb") as handle:
         if hashlib.file_digest(handle, "sha256").hexdigest() != part["sha256"]:
             raise ValueError("delivery digest mismatch: " + part["path"])
@@ -167,14 +170,37 @@ def _insert(mapping, key, value):
     mapping[key] = value
 
 
-def _load(root, cutoff):
+# The risk target uses price excursions and split-aligned price returns. It needs
+# raw extrema, but no settlement, distribution tax fields or total-return levels.
+RISK_PRICE_FIELDS = ("asset session published_at price_source open high low close volume currency "
+                     "price_basis action_source split_ratio ex_at native_quarter").split()
+
+
+ACCOUNT_PRICE_FIELDS = {"open_volume", "pay_at", "dividend_category", "withholding_rate", "settle_at"}
+GROSS_PRICE_FIELDS = [name for name in COLUMNS["prices"] if name not in ACCOUNT_PRICE_FIELDS]
+
+
+def _load(root, cutoff, *, risk_prices=False, account_fields=True):
     root = Path(root).resolve()
     m, parts, limit = _manifest(root, cutoff)
+    # Shared market clocks repeat across securities. Limit retained strings to this delivery.
+    stamp_text = lru_cache(maxsize=1024)(_stamp)
+
+    def stamp(value):
+        return stamp_text(value if isinstance(value, str) else value.isoformat())
+
     def records(role):
         for p, path in parts:
             if p["role"] != role:
                 continue
-            for row in _rows(path, p):
+            fields = None
+            if risk_prices and role == "prices":
+                fields = RISK_PRICE_FIELDS
+            elif not account_fields and role == "prices":
+                fields = GROSS_PRICE_FIELDS
+            elif risk_prices and role == "native_daily":
+                fields = [*COLUMNS["native_daily"], "high", "low"]
+            for row in _rows(path, p, fields):
                 if role == "native_roster":
                     obs = str(row["start"])[:10]
                     known = str(row["public_date"])[:10]
@@ -184,7 +210,7 @@ def _load(root, cutoff):
                     obs = known = str(row["date"])[:10]
                 else:
                     obs = str(row["valid_from"] if role == "universe" else row["session"])[:10]
-                    known = _stamp(row["published_at"])[:10] if row.get("published_at") else obs
+                    known = stamp(row["published_at"])[:10] if row.get("published_at") else obs
                 if not (p["first"] <= _day(obs) <= p["last"] and _day(known) <= p["last_knowledge_date"]):
                     raise ValueError("row outside attested partition: " + p["path"])
                 yield row
@@ -206,7 +232,7 @@ def _load(root, cutoff):
     members = defaultdict(list)
     for r in records("universe"):
         a, start, end = r["asset"], _day(r["valid_from"]), _day(r["valid_to"])
-        r["published_at"] = _stamp(r["published_at"])
+        r["published_at"] = stamp(r["published_at"])
         r["rank"] = int(r["rank"])
         r["trade_eligible"] = _flag(r["trade_eligible"])
         if not a or not r["sector"] or not r["benchmark"] or r["currency"] != "USD" or not r["source"] or start > end or r["rank"] < 1:
@@ -215,7 +241,7 @@ def _load(root, cutoff):
             n = rosters[(r["native_quarter"], a)]
             pub_day = _day(str(n["public_date"])[:10])
             if pub_day >= start:
-                release = _stamp(r["native_release_at"]) if r.get("native_release_at") else None
+                release = stamp(r["native_release_at"]) if r.get("native_release_at") else None
                 if (not release or release[:10] != pub_day or start not in sessions or
                         release >= sessions[start][0] or release > r["published_at"]):
                     raise ValueError("same-day 13F activation requires a verified release before the session open")
@@ -225,12 +251,11 @@ def _load(root, cutoff):
         members[a].append(r)
     del rosters
     prices = defaultdict(list)
-    keys = set()
     for r in records("prices"):
         a, d = r["asset"], _day(r["session"])
         if not a or d not in sessions or r["currency"] != "USD":
             raise ValueError("unsupported currency, identity or session")
-        known = _stamp(r["published_at"])
+        known = stamp(r["published_at"])
         if known < sessions[d][1] or known[:10] >= limit:
             raise ValueError("daily bar published before its close or beyond cutoff")
         if r.get("native_quarter"):
@@ -239,8 +264,28 @@ def _load(root, cutoff):
                 raise ValueError("native adjusted execution price needs independently sourced raw prices")
             r.update(open=n["open"], close=n["close"], volume=n["volume"],
                      price_source=n.get("source") or r.get("price_source"))
+            if risk_prices:
+                r.update(high=n.get("high"), low=n.get("low"))
         if r["price_basis"] != "as_traded" or not r["action_source"]:
             raise ValueError("execution prices and corporate actions must be verified")
+        r["published_at"] = known
+        if risk_prices:
+            if not str(r.get("price_source") or "").strip():
+                raise ValueError("T6 requires the daily as-traded price source")
+            for field in ("open", "close", "split_ratio"):
+                r[field] = positive(r[field])
+            r["volume"] = number(r["volume"])
+            if r["volume"] < 0 or not r["volume"].is_integer():
+                raise ValueError("invalid daily share volume")
+            for field in ("high", "low"):
+                r[field] = None if r.get(field) in (None, "") else positive(r[field])
+            if ((r["low"] is not None and r["low"] > min(r["open"], r["close"]))
+                    or (r["high"] is not None and r["high"] < max(r["open"], r["close"]))):
+                raise ValueError("daily high/low outside OHLC order")
+            if r["split_ratio"] != 1 and stamp(r["ex_at"]) != sessions[d][0]:
+                raise ValueError("T6 split effective clock must equal the session open")
+            prices[(a, d)].append(r)
+            continue
         supplied = [r.get(k) not in (None, "") for k in ("tri_open", "tri_close")]
         if supplied[0] != supplied[1]:
             raise ValueError("incomplete total-return anchor")
@@ -253,32 +298,38 @@ def _load(root, cutoff):
             r[field] = number(r[field])
         if min(r["volume"], r["dividend_per_share"]) < 0:
             raise ValueError("negative volume or distribution")
-        r["open_volume"] = None if r.get("open_volume") in (None, "") else number(r["open_volume"])
-        if r["open_volume"] is not None and r["open_volume"] < 0:
-            raise ValueError("negative opening volume")
         if r["dividend_per_share"] > 0 or r["split_ratio"] != 1:
-            if _stamp(r["ex_at"]) != sessions[d][0]:
+            if stamp(r["ex_at"]) != sessions[d][0]:
                 raise ValueError("unsupported or unverified ex-event time")
-        if r["dividend_per_share"] > 0 and _stamp(r["pay_at"]) < _stamp(r["ex_at"]):
-            raise ValueError("invalid dividend pay time")
-        if r["dividend_per_share"] > 0:
-            if not r.get("dividend_category"):
-                raise ValueError("dividend category and applicable withholding required")
-            r["withholding_rate"] = number(r["withholding_rate"])
-            if r["dividend_category"] == "us_ordinary_treaty" and not math.isclose(r["withholding_rate"], .10):
-                raise ValueError("us_ordinary_treaty withholding must equal 0.10")
-            if not 0 <= r["withholding_rate"] <= 1:
-                raise ValueError("withholding outside [0,1]")
-        if _stamp(r["settle_at"]) < sessions[d][0]:
-            raise ValueError("settlement before execution")
-        key = (a, d, known)
-        if key in keys:
-            raise ValueError("duplicate vintage for " + str(key))
-        keys.add(key)
-        r["published_at"] = known
+        if account_fields:
+            r["open_volume"] = None if r.get("open_volume") in (None, "") else number(r["open_volume"])
+            if r["open_volume"] is not None and r["open_volume"] < 0:
+                raise ValueError("negative opening volume")
+            if r["dividend_per_share"] > 0 and stamp(r["pay_at"]) < stamp(r["ex_at"]):
+                raise ValueError("invalid dividend pay time")
+            if r["dividend_per_share"] > 0:
+                if not r.get("dividend_category"):
+                    raise ValueError("dividend category and applicable withholding required")
+                r["withholding_rate"] = number(r["withholding_rate"])
+                if r["dividend_category"] == "us_ordinary_treaty" and not math.isclose(r["withholding_rate"], .10):
+                    raise ValueError("us_ordinary_treaty withholding must equal 0.10")
+                if not 0 <= r["withholding_rate"] <= 1:
+                    raise ValueError("withholding outside [0,1]")
+            r["settle_at"] = stamp(r["settle_at"])
+            if r["settle_at"] < sessions[d][0]:
+                raise ValueError("settlement before execution")
         prices[(a, d)].append(r)
-    for versions in prices.values():
-        versions.sort(key=lambda r: r["published_at"])
+    del raw
+    if not members or not sessions or not prices:
+        raise ValueError("empty delivery")
+    for (asset, day), versions in prices.items():
+        if len(versions) > 1:
+            versions.sort(key=lambda r: r["published_at"])
+            for previous, current in pairwise(versions):
+                if previous["published_at"] == current["published_at"]:
+                    raise ValueError("duplicate vintage for " + str((asset, day, current["published_at"])))
+    if risk_prices:
+        return m, limit, sessions, members, prices
     # Gross TRI reinvests on the ex-open. Compare raw cash/share economics, using
     # only a contiguous prior session. Vendors may normalize the level per asset.
     ordered = sorted(sessions)
@@ -314,8 +365,6 @@ def _load(root, cutoff):
             overnight = r["split_ratio"] * (r["open"] + r["dividend_per_share"]) / prev["close"]
             if not agrees(r["tri_open"] / prev["tri_close"], overnight):
                 raise ValueError("overnight total return, split or cash distribution mismatch: " + asset + "/" + d)
-    if not members or not sessions or not prices:
-        raise ValueError("empty delivery")
     return m, limit, sessions, members, prices
 
 def _asof(prices, asset, d, knowledge):
@@ -343,8 +392,13 @@ def _features(prices, a, b, days, i, clock):
         return row
     own = [bar(a, lag) for lag in range(21)]
     current = own[0]
+    if days[i-60] < current.get("tri_segment_start", ""):
+        raise LookupError("incomplete continuous stock return history")
     history = [total_return(bar(a, n)["tri_close"], current["tri_close"]) for n in (1, 5, 20, 60)]
-    peer = bar(b, 0)["tri_close"]
+    peer_row = bar(b, 0)
+    if days[i-20] < peer_row.get("tri_segment_start", ""):
+        raise LookupError("incomplete continuous benchmark return history")
+    peer = peer_row["tri_close"]
     peer_5 = total_return(bar(b, 5)["tri_close"], peer)
     peer_20 = total_return(bar(b, 20)["tri_close"], peer)
     daily_returns = [total_return(y["tri_close"], x["tri_close"]) for x, y in zip(own, own[1:])]
@@ -370,7 +424,8 @@ def _membership(records, session, clock):
             raise ValueError("conflicting PIT classifications at identical release instant")
         if old is None or old["published_at"] < r["published_at"]:
             versions[key] = r
-    active = [r for r in versions.values() if r["valid_from"] <= session <= r["valid_to"]]
+    active = [r for r in versions.values() if r["valid_from"] <= session <= r["valid_to"]
+              and (not r.get("valid_until_at") or clock < r["valid_until_at"])]
     if not active:
         return None
     active.sort(key=lambda r: (r["valid_from"], r["published_at"]))
@@ -384,7 +439,35 @@ def iter_t3(root, *, cutoff=HARD_STOP, block_size=32):
     yield from _iter_loaded(_load(root, cutoff), block_size)
 
 
-def _iter_loaded(loaded, block_size):
+def _own_stock_outcome(prices, asset, day, clock, first, last, limit, row):
+    """Project the stock-only label and next-open gap; keep them outside model features."""
+    row.update(own_label_available_at=None, own_label_missing_reason=None, pre_entry_gap_own=None)
+    try:
+        entry = _initial(prices, asset, first)
+        row["execution_price"] = entry["open"]
+        prior = _asof(prices, asset, day, clock)
+        if entry.get("tri_segment") == prior.get("tri_segment") and entry["published_at"][:10] < limit:
+            row["pre_entry_gap_own"] = total_return(prior["tri_close"], entry["tri_open"])
+    except LookupError:
+        pass
+    try:
+        entry = _initial(prices, asset, first)
+        exit = _initial(prices, asset, last)
+        row["mark_price"] = exit["close"]
+        if entry.get("tri_segment") != exit.get("tri_segment"):
+            raise LookupError("stock gross-return series breaks inside label interval")
+        maturity = max(entry["published_at"], exit["published_at"])
+        if maturity[:10] >= limit:
+            raise LookupError("stock label immature at cutoff")
+        row["own_return"] = total_return(entry["tri_open"], exit["tri_close"])
+        row["own_label_available_at"] = maturity
+    except LookupError as exc:
+        row["own_label_missing_reason"] = str(exc)
+        return None
+    return entry, exit
+
+
+def _iter_loaded(loaded, block_size, *, member_items=None, independent_own=False):
     if block_size < 1:
         raise ValueError("block_size must be positive")
     m, limit, sessions, members, prices = loaded
@@ -395,6 +478,9 @@ def _iter_loaded(loaded, block_size):
     if end and end < limit and (end not in sessions or len(days) < 6 or end > days[-6]):
         raise ValueError("calendar does not cover the frozen final decision and its five-session horizon")
     digest = _delivery_id(m)
+    all_members = sorted(members.items())
+    if member_items is None:
+        member_items = lambda day: all_members
     for chunk in range(0, len(days) - 5, block_size):
         for i in range(chunk, min(chunk + block_size, len(days) - 5)):
             day = days[i]
@@ -403,7 +489,7 @@ def _iter_loaded(loaded, block_size):
             first, last = days[i + 1], days[i + 5]
             clock = sessions[day][2]
             count = 0
-            for a, records in sorted(members.items()):
+            for a, records in member_items(day):
                 record = _membership(records, day, clock)
                 if record is None:
                     continue
@@ -418,17 +504,41 @@ def _iter_loaded(loaded, block_size):
                            market="US", sector=record["sector"], trade_eligible=record["trade_eligible"],
                            rank=record["rank"], label_available_at=None, execution_price=None, mark_price=None, delivery_id=digest,
                            features_available_at=None, feature_version="t3-eod-v1.1")
+                if independent_own:
+                    own_endpoints = _own_stock_outcome(prices, a, day, clock, first, last, limit, row)
+                    row["pre_entry_gap_industry"] = None
+                    if b:
+                        try:
+                            prior = _asof(prices, b, day, clock)
+                            entry = _initial(prices, b, first)
+                            if entry.get("tri_segment") == prior.get("tri_segment") and entry["published_at"][:10] < limit:
+                                row["pre_entry_gap_industry"] = total_return(prior["tri_close"], entry["tri_open"])
+                        except LookupError:
+                            pass
+                if b is None:
+                    row.update(missing_reason="missing_admissible_industry",
+                               label_missing_reason="missing_admissible_industry")
+                    yield row
+                    continue
                 try:
                     row["features"], row["baseline"], last_input = _features(prices, a, b, days, i, clock)
                     row["features_available_at"] = max(last_input, record["published_at"])
                 except LookupError as exc:
                     feature_error = str(exc)
                 try:
-                    asset_in = _initial(prices, a, first)
-                    row["execution_price"] = asset_in["open"]
-                    asset_out = _initial(prices, a, last)
-                    row["mark_price"] = asset_out["close"]
+                    if independent_own:
+                        if own_endpoints is None:
+                            raise LookupError(row["own_label_missing_reason"])
+                        asset_in, asset_out = own_endpoints
+                    else:
+                        asset_in = _initial(prices, a, first)
+                        row["execution_price"] = asset_in["open"]
+                        asset_out = _initial(prices, a, last)
+                        row["mark_price"] = asset_out["close"]
                     peer_in, peer_out = _initial(prices, b, first), _initial(prices, b, last)
+                    if (asset_in.get("tri_segment") != asset_out.get("tri_segment") or
+                            peer_in.get("tri_segment") != peer_out.get("tri_segment")):
+                        raise LookupError("noncomparable gross-return segments across the five-session label")
                     maturity = max(r["published_at"] for r in (asset_in, asset_out, peer_in, peer_out))
                     row["label_available_at"] = maturity
                     if maturity[:10] >= limit:
@@ -440,7 +550,7 @@ def _iter_loaded(loaded, block_size):
                 row["missing_reason"] = feature_error
                 row["label_missing_reason"] = label_error
                 yield row
-            if not count:
+            if not count and not m.get("allow_empty_dates"):
                 raise ValueError("no PIT members in scheduled decision cross-section: " + day)
 
 
@@ -467,14 +577,15 @@ def _tape_loaded(loaded):
                            "price_basis": r["price_basis"], "currency": r["currency"],
                            "known_at": r["published_at"],
                            "volume": r["open_volume"] if opening else None,
-                           "settle_at": _stamp(r["settle_at"]),
+                           "settle_at": r["settle_at"],
                            "split_ratio": r["split_ratio"] if opening else 1.0,
                            "dividend_per_share": r["dividend_per_share"] if opening else 0.0,
                            "ex_at": (_stamp(r["ex_at"]) if opening and r.get("ex_at") else None),
                            "pay_at": (_stamp(r["pay_at"]) if opening and r.get("pay_at") else None),
                            "dividend_category": r.get("dividend_category") if opening else None,
                            "withholding_rate": (r.get("withholding_rate") if opening else None)})
-    return sorted(events, key=lambda e: (e["at"], e["asset"], e["kind"]))
+    events.sort(key=lambda e: (e["at"], e["asset"], e["kind"]))
+    return events
 
 
 def prepare_t3(root, *, cutoff=HARD_STOP, block_size=32):

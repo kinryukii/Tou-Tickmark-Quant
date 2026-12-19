@@ -70,6 +70,18 @@ class SourceTreeTests(unittest.TestCase):
                      "config/project.json", "tests/link.py"):
             self.assertIn(path, result.stderr)
 
+    def test_only_reviewed_native_sources_are_publishable(self):
+        native = "tickmark/t4_v3_kernel.cpp"
+        self.stage(native, b"int kernel() { return 0; }\n")
+        self.git("commit", "-qm", "synthetic native source")
+        self.assertEqual(self.gate("--history", "HEAD").returncode, 0)
+        self.stage("tickmark/t4_v3_unreviewed.cpp", b"int x;\n")
+        self.stage(native, b"symbol,date,close\nTEST,2001-01-01,10\n")
+        result = self.gate()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unreviewed.cpp", result.stderr)
+        self.assertIn("market, sample, prediction or account table", result.stderr)
+
     def test_outgoing_history_detects_deleted_artifact(self):
         self.stage("analysis/private.md", b"synthetic")
         self.git("-c", "core.hooksPath=unused", "commit", "-qm", "synthetic forbidden artifact")

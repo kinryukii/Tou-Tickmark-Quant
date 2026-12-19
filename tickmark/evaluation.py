@@ -197,3 +197,31 @@ def account_differences(replays):
         output[name] = {"before_cost_delta": gross, "execution_cost_effect": net - gross,
                         "tax_effect": taxed - net, "after_tax_delta": taxed}
     return output
+
+
+def decision_differences(a, b):
+    """Account effects, excluding unique IDs and model names when the economic events coincide."""
+    keys = sorted(set(a["legs"]) | set(b["legs"]))
+    plans = starts = fills = orders = 0
+    first = None
+    for clock, asset in keys:
+        def path(branch):
+            key = clock, asset
+            _, leg = branch["legs"].get(key, (None, {}))
+            events = branch["events"].get(key, ())
+            return (tuple(leg.get(k) for k in ("side", "planned_quantity", "limit_price")),
+                    [(e["at"], e["side"], e.get("batch"), e.get("ordered_quantity")) for e in events if e.get("order_id")
+                     and (e.get("window_minute") or 0) == 0],
+                    [(e["at"], e["side"], e["filled_quantity"], e["execution_price"]) for e in events if e.get("fill_id")])
+        left, right = path(a), path(b)
+        if left[1] or right[1] or left[0][0] in ("sell", "buy") or right[0][0] in ("sell", "buy"):
+            orders += 1
+        plans += left[0] != right[0]
+        starts += left[1] != right[1]
+        fills += left[2] != right[2]
+        if first is None and left[1:] != right[1:]:
+            first = dict(decision_at=clock, asset=asset, complete=left[1:], reference=right[1:])
+    return dict(plan_legs=len(keys), intended_legs=orders, changed_plans=plans, changed_starts=starts,
+                changed_fills=fills, start_change_fraction=starts/orders if orders else None,
+                fill_change_fraction=fills/orders if orders else None,
+                first_execution_divergence=first)

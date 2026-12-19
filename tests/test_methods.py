@@ -337,7 +337,8 @@ class MethodTest(unittest.TestCase):
         self.assertIn(orphan.stem, published)
 
     def test_method_registry(self):
-        self.assertEqual(list_methods("T7"), ("quantile_20",))
+        self.assertEqual(list_methods("T7_CAPACITY"), ("quantile_20",))
+        self.assertEqual(list_methods("T7"), ())
         self.assertIn("quantile_90", list_methods("T6"))
         for target in ("T1", "T2", "T3", "T3_INTRADAY", "T4", "T5", "T6", "T7", "T8"):
             from tickmark.methods import _model

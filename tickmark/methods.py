@@ -6,6 +6,7 @@ import math
 import os
 from collections import defaultdict
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 import shutil
 import tempfile
@@ -17,11 +18,14 @@ from .layout import safe_child
 
 HARD_CUTOFF = "2026-01-01"
 DEFAULT_PAIR = ("elastic_net", "shallow_gbr")
+T2_POOL_METHOD = "hierarchical_ridge"
+T3_CHALLENGER = "small_mlp"
 REGISTRY = {
     "T1": ("ridge",), "T2": ("ridge",), "T3": DEFAULT_PAIR,
     "T3_INTRADAY": ("shallow_gbr",), "T4": ("shallow_gbr",),
     "T5": ("shallow_gbr",), "T6": ("quantile_10", "quantile_90"),
-    "T7": ("quantile_20",), "T8": ("ridge",),
+    "T7": (), "T8": (),  # Allocation and portfolio evaluation do not fit estimators.
+    "T7_CAPACITY": ("quantile_20",), "T8_ACTION_V3": ("ridge",), "T8_CAPACITY_V2": ("ridge",),
 }
 PARAMS = {
     "ridge": {"alpha": 1.0},
@@ -32,17 +36,33 @@ PARAMS = {
 for _q in (10, 20, 90):
     PARAMS[f"quantile_{_q}"] = {**PARAMS["shallow_gbr"], "loss": "quantile", "alpha": _q / 100}
 
+T3_CHALLENGER_PARAMS = {
+    "hidden_layer_sizes": [16], "activation": "relu", "solver": "adam", "alpha": 0.001,
+    "batch_size": 256, "learning_rate_init": 0.001, "max_iter": 40, "early_stopping": False,
+    "random_state": 47,
+}
+
 
 def list_methods(target):
     return REGISTRY[target]
 
 
 def _model(name):
+    if name == T2_POOL_METHOD:
+        from .t2_pool import HierarchicalRidge, PARAMS as pool_params
+        return HierarchicalRidge(**pool_params)
+
     from sklearn.ensemble import GradientBoostingRegressor
     from sklearn.linear_model import ElasticNet, Ridge
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
 
+    if name == T3_CHALLENGER:
+        from sklearn.compose import TransformedTargetRegressor
+        from sklearn.neural_network import MLPRegressor
+
+        regressor = make_pipeline(StandardScaler(), MLPRegressor(**T3_CHALLENGER_PARAMS))
+        return TransformedTargetRegressor(regressor=regressor, transformer=StandardScaler())
     if name in ("elastic_net", "ridge"):
         regression = ElasticNet if name == "elastic_net" else Ridge
         return make_pipeline(StandardScaler(), regression(**PARAMS[name]))
@@ -175,18 +195,26 @@ def _rows_and_manifest(rows, cutoff):
     seen = set()
     panel_keys = set()
     feature_count = None
+
+    @lru_cache(maxsize=512)
+    def clock(value):
+        stamp = _utc(value)
+        return stamp, stamp.isoformat()
+
     for raw in rows:
         meta = {field: raw[field] for field in fields}
         key = meta["sample_id"]
         if not isinstance(key, str) or not key or key in seen:
             raise ValueError(f"Invalid or duplicate sample_id: {key!r}")
         seen.add(key)
-        decision, earliest, end = (_utc(meta[k]) for k in ("decision_at", "available_at", "end_at"))
+        time_fields = ("decision_at", "available_at", "end_at")
+        times = [clock(str(meta[field])) for field in time_fields]
+        (decision, _), (earliest, _), (end, _) = times
         if not decision <= earliest <= end or end <= decision or end >= cutoff:
             raise ValueError(f"Temporal contract failed for {key}")
-        for field, stamp in zip(("decision_at", "available_at", "end_at"), (decision, earliest, end)):
-            meta[field] = stamp.isoformat()
-        maturity = None
+        for field, (_, canonical) in zip(time_fields, times):
+            meta[field] = canonical
+        maturity = maturity_iso = None
         if meta["target"] in {"T1", "T2", "T3", "T3_INTRADAY", "T6", "T7"}:
             panel_key = (meta["target"], meta["asset"], decision)
             if panel_key in panel_keys:
@@ -198,7 +226,7 @@ def _rows_and_manifest(rows, cutoff):
         if y is not None:
             if not raw.get("label_available_at"):
                 raise ValueError(f"Observed target missing actual label availability: {key}")
-            maturity = _utc(raw["label_available_at"])
+            maturity, maturity_iso = clock(str(raw["label_available_at"]))
             if maturity < end:
                 raise ValueError(f"Label availability precedes the target endpoint: {key}")
             y = float(y)
@@ -207,8 +235,7 @@ def _rows_and_manifest(rows, cutoff):
         label_reason = str(raw.get("label_missing_reason") or ("label_unavailable" if y is None else ""))
         if y is not None and (label_reason or maturity >= cutoff):
             raise ValueError(f"Unusable label supplied for {key}")
-        meta.update(label_available_at=maturity.isoformat() if y is not None else None,
-                    label_missing_reason=label_reason)
+        meta.update(label_available_at=maturity_iso, label_missing_reason=label_reason)
         source = raw.get("features")
         reason = str(raw.get("missing_reason") or "")
         features = None
@@ -216,10 +243,10 @@ def _rows_and_manifest(rows, cutoff):
             if all(v is not None and math.isfinite(float(v)) for v in source):
                 if not raw.get("features_available_at"):
                     raise ValueError(f"Feature vector missing availability evidence: {key}")
-                feature_asof = _utc(raw["features_available_at"])
+                feature_asof, feature_asof_iso = clock(str(raw["features_available_at"]))
                 if feature_asof > decision:
                     raise ValueError(f"Features published after the decision: {key}")
-                meta["features_available_at"] = feature_asof.isoformat()
+                meta["features_available_at"] = feature_asof_iso
                 features = tuple(float(v) for v in source)
                 if feature_count not in (None, len(features)):
                     raise ValueError("Inconsistent feature dimension")
@@ -259,8 +286,8 @@ def _units(indexed, min_dates, width):
 
 def run_methods(rows, store, *, data_version, cutoff=HARD_CUTOFF, min_train_dates=10,
                 fold_dates=5, feature_version=None, label_version=None, upstream=(),
-                methods=DEFAULT_PAIR, resource_snapshot=None, result_store=None):
-    """Fit one or more methods; compatible separate invocations share samples and folds."""
+                methods=DEFAULT_PAIR, resource_snapshot=None, result_store=None, only_fold=None):
+    """Fit walk-forward models, or publish one fold under the same resumable run identity."""
     import joblib
     import numpy as np
     import sklearn
@@ -279,9 +306,23 @@ def run_methods(rows, store, *, data_version, cutoff=HARD_CUTOFF, min_train_date
     feature_version = feature_version or first.get("feature_version") or "v1"
     label_version = label_version or first.get("label_version") or "v1"
     target = first["target"]
-    if len(set(methods)) != len(methods) or not set(methods) <= set(list_methods(target)):
+    available = set(list_methods(target))
+    if target == "T2":
+        available.add(T2_POOL_METHOD)
+    if target == "T3":
+        available.add(T3_CHALLENGER)
+    if len(set(methods)) != len(methods) or not set(methods) <= available:
         raise ValueError(f"Unsupported methods for {target}: {methods}")
+    method_params = PARAMS
+    if T2_POOL_METHOD in methods:
+        from .t2_pool import PARAMS as pool_params
+        method_params = {**PARAMS, T2_POOL_METHOD: pool_params}
+    if T3_CHALLENGER in methods:
+        method_params = {**PARAMS, T3_CHALLENGER: T3_CHALLENGER_PARAMS}
     units = _units(indexed, min_train_dates, fold_dates)
+    if only_fold is not None and (type(only_fold) is not int or not 0 <= only_fold < len(units)):
+        raise ValueError("Selected fold is outside the validation plan")
+    selected_folds = range(len(units)) if only_fold is None else (only_fold,)
     dataset = {"schema": 1, "content_hash": content_id, "data_version": data_version,
                "feature_version": feature_version, "label_version": label_version,
                "target": target, "unit": indexed[0][2]["unit"], "cutoff": cutoff_dt.isoformat(),
@@ -300,7 +341,7 @@ def run_methods(rows, store, *, data_version, cutoff=HARD_CUTOFF, min_train_date
     sample_manifest = _get(safe_child(samples, "manifest.json"))
     if sample_manifest != {**dataset, "sha256": _file_hash(safe_child(samples, "evaluation_inputs.jsonl"))}:
         raise ValueError("Shared evaluation input integrity failed")
-    plan = {"schema": 2, "method_params": PARAMS, "dataset": samples.name, "min_train_dates": min_train_dates,
+    plan = {"schema": 2, "method_params": method_params, "dataset": samples.name, "min_train_dates": min_train_dates,
             "fold_dates": fold_dates, "fold_count": len(units), "sklearn": sklearn.__version__,
             "numpy": np.__version__, "implementation": _file_hash(Path(__file__))}
     if result_store is not None:
@@ -339,8 +380,34 @@ def run_methods(rows, store, *, data_version, cutoff=HARD_CUTOFF, min_train_date
                              "training_labels_mature_through": mature[prefix - 1][0].isoformat() if prefix else None})
     fit_count = reused = 0
     representative_folds = {}
+    representative_limit = fold_history[selected_folds[-1]]["train_rows"]
+    first_fitted = next((fold for fold, history in enumerate(fold_history)
+                         if fold and history["train_rows"] >= 2 and history["train_dates"] >= min_train_dates), None)
+    dense_training = None
+    matrix_pack_seconds = matrix_bytes = 0
+
+    def training_prefix(length):
+        nonlocal dense_training, matrix_pack_seconds, matrix_bytes
+        if dense_training is None:
+            pack_start = time.perf_counter()
+            # Make the C-contiguous array once in the same maturity order used by every fold.
+            count = representative_limit
+            width = len(indexed[mature[0][1]][3])
+            rows = (indexed[mature[position][1]] for position in range(count))
+            features = np.fromiter((row[3] for row in rows), dtype=np.dtype((float, width)), count=count)
+            outcomes = np.fromiter((indexed[mature[position][1]][2]["y"] for position in range(count)),
+                                   dtype=float, count=count)
+            features.setflags(write=False)
+            outcomes.setflags(write=False)
+            dense_training = features, outcomes
+            matrix_pack_seconds = time.perf_counter() - pack_start
+            matrix_bytes = features.nbytes + outcomes.nbytes
+        features, outcomes = dense_training
+        return features[:length], outcomes[:length]
+
     for name in methods:
-        for fold, indices in enumerate(units):
+        for fold in selected_folds:
+            indices = units[fold]
             directory = safe_child(run, name, f"fold-{fold:05d}")
             start = indexed[indices[0]][0]
 
@@ -384,8 +451,8 @@ def run_methods(rows, store, *, data_version, cutoff=HARD_CUTOFF, min_train_date
                 reused += 1
                 continue
             history = fold_history[fold]
-            train = [i for _, i in mature[:history["train_rows"]]]
-            fitted = bool(fold and len(train) >= 2 and history["train_dates"] >= min_train_dates)
+            train_length = history["train_rows"]
+            fitted = bool(fold and train_length >= 2 and history["train_dates"] >= min_train_dates)
             if fitted:
                 representative_folds.setdefault(name, fold)
             t0 = time.perf_counter()
@@ -401,8 +468,7 @@ def run_methods(rows, store, *, data_version, cutoff=HARD_CUTOFF, min_train_date
                         model = _model(name)
                         fit_start = time.perf_counter()
                         fit_count += 1
-                        model.fit(np.asarray([indexed[i][3] for i in train]),
-                                  np.asarray([indexed[i][2]["y"] for i in train]))
+                        model.fit(*training_prefix(train_length))
                         fit_seconds = time.perf_counter() - fit_start
                     predict_start = time.perf_counter()
                     values = infer(model)
@@ -418,8 +484,8 @@ def run_methods(rows, store, *, data_version, cutoff=HARD_CUTOFF, min_train_date
                     new_bytes += added
                 _put(staging / "receipt.json", {
                     "status": "complete", "run": run.name, "method": name, "fold": fold,
-                    "params": PARAMS[name], **history, "fit_count": int(fitted),
-                    "threads": 1, "representative_fold": representative_folds.get(name) == fold,
+                    "params": method_params[name], **history, "fit_count": int(fitted),
+                    "threads": 1, "representative_fold": first_fitted == fold,
                     "fit_seconds": round(fit_seconds, 8), "inference_seconds": round(predict_seconds, 8),
                     "job_before": before,
                     "job_after": resource_snapshot() if resource_snapshot is not None else None,
@@ -443,7 +509,8 @@ def run_methods(rows, store, *, data_version, cutoff=HARD_CUTOFF, min_train_date
                 raise
     return {"run_dir": str(run), "fit_count": fit_count, "reused_folds": reused,
             "fold_count": len(units), "methods": list(methods), "representative_folds": representative_folds,
-            "incremental_bytes": new_bytes, "recovered_prediction_files": recovered}
+            "incremental_bytes": new_bytes, "recovered_prediction_files": recovered,
+            "training_matrix_pack_seconds": round(matrix_pack_seconds, 8), "training_matrix_bytes": matrix_bytes}
 
 
 def _read_fold(directory, run_id, method, fold, *, check_model=False, result_store=None, recover=None):
@@ -476,6 +543,71 @@ def _read_fold(directory, run_id, method, fold, *, check_model=False, result_sto
     return receipt, pred_path
 
 
+_ALIGNED_FIELDS = ("asset", "decision_at", "available_at", "end_at", "benchmark", "target", "unit")
+
+
+def _evaluation_inputs(run, plan, result_store):
+    if plan.get("prediction_layout") == "external_sha256":
+        if result_store is None:
+            raise ValueError("This run requires its configured external result_store")
+        _, result_store = _two_stores(run.parent.parent, result_store)
+    else:
+        result_store = None
+    samples = safe_child(result_store or run.parent.parent, "datasets", plan["dataset"])
+    manifest = _get(safe_child(samples, "manifest.json"))
+    checksum = manifest.pop("sha256")
+    shared = safe_child(samples, "evaluation_inputs.jsonl")
+    if _hash(manifest) != samples.name or _file_hash(shared) != checksum:
+        raise ValueError("Shared evaluation input integrity failed")
+    return result_store, manifest, iter(_read_rows(shared))
+
+
+def iter_method_folds(run_dir, method, *, result_store=None):
+    """Stream verified single-method OOF rows with their targets, one complete fold at a time."""
+    run = safe_child(run_dir)
+    plan = _get(safe_child(run, "manifest.json"))
+    if _hash(plan) != run.name or method not in plan["method_params"]:
+        raise ValueError("Invalid OOF run identity or method")
+    result_store, manifest, metadata = _evaluation_inputs(run, plan, result_store)
+    total = 0
+    previous = None
+    for fold in range(plan["fold_count"]):
+        directory = safe_child(run, method, f"fold-{fold:05d}")
+        receipt, path = _read_fold(directory, run.name, method, fold, result_store=result_store)
+        if receipt["params"] != plan["method_params"][method]:
+            raise ValueError("OOF receipt parameters differ from the run plan")
+        ready = bool(receipt["fit_count"])
+        rows = []
+        dates = set()
+        for prediction in _read_rows(path):
+            meta = next(metadata, None)
+            if meta is None or meta["sample_id"] != prediction["sample_id"]:
+                raise ValueError("OOF sample identity mismatch")
+            if any(prediction[field] != meta[field] for field in _ALIGNED_FIELDS):
+                raise ValueError("Incompatible prediction contracts")
+            if (prediction["method"], prediction["fold"], prediction["method_version"],
+                    prediction["feature_version"], prediction["label_version"]) != (
+                    method, fold, plan["implementation"], manifest["feature_version"], manifest["label_version"]):
+                raise ValueError("OOF prediction provenance differs from the run plan")
+            decision = _utc(meta["decision_at"])
+            key = (decision, meta["sample_id"])
+            if previous is not None and (key <= previous or (not rows and decision.date() <= previous[0].date())):
+                raise ValueError("OOF fold splits a decision date or changes sample order")
+            if not rows and decision != _utc(receipt["validation_start"]):
+                raise ValueError("Misaligned validation start")
+            previous = key
+            dates.add(decision.date())
+            rows.append({**meta, **prediction, "model_ready": ready, "method_ready": ready})
+        width = plan["fold_dates"] if fold else plan["min_train_dates"]
+        date_count_ok = (0 < len(dates) <= width if fold == plan["fold_count"] - 1 else len(dates) == width)
+        if len(rows) != receipt["prediction_count"] or not date_count_ok:
+            raise ValueError("Unexpected OOF fold size")
+        total += len(rows)
+        yield {"fold": fold, "receipt": receipt, "predictions": rows}
+    if next(metadata, None) is not None or total != manifest["rows"]:
+        raise ValueError("Incomplete OOF universe")
+
+
 def iter_evaluation_folds(run_dir, *, fixed_weight=0.5, methods=DEFAULT_PAIR, second_run_dir=None,
                           result_store=None):
     """Stream a fold at a time from the two predictions and shared evaluation inputs."""
@@ -486,20 +618,9 @@ def iter_evaluation_folds(run_dir, *, fixed_weight=0.5, methods=DEFAULT_PAIR, se
     if plans[0] != plans[1] or any(_hash(plan) != run.name for run, plan in zip(runs, plans)):
         raise ValueError("Incompatible datasets, fold plans or implementations")
     plan = plans[0]
-    if plan.get("prediction_layout") == "external_sha256":
-        if result_store is None:
-            raise ValueError("This run requires its configured external result_store")
-        for run in runs:
-            _, result_store = _two_stores(run.parent.parent, result_store)
-    else:
-        result_store = None
-    samples = safe_child(result_store or runs[0].parent.parent, "datasets", plan["dataset"])
-    manifest = _get(safe_child(samples, "manifest.json"))
-    checksum = manifest.pop("sha256")
-    shared = safe_child(samples, "evaluation_inputs.jsonl")
-    if _hash(manifest) != samples.name or _file_hash(shared) != checksum:
-        raise ValueError("Shared evaluation input integrity failed")
-    metadata = iter(_read_rows(shared))
+    result_store, manifest, metadata = _evaluation_inputs(runs[0], plan, result_store)
+    if result_store is not None:
+        _two_stores(runs[1].parent.parent, result_store)
     total = 0
     weighted_history = []
     # Each mature decision date contributes one mean squared error to the blend objective.
@@ -510,7 +631,6 @@ def iter_evaluation_folds(run_dir, *, fixed_weight=0.5, methods=DEFAULT_PAIR, se
     numerator = denominator = 0.0
     mature_oof_rows = 0
     mature_through = None
-    aligned_fields = ("asset", "decision_at", "available_at", "end_at", "benchmark", "target", "unit")
     for fold in range(plan["fold_count"]):
         result = {name: [] for name in ("A", "B", "equal", "learned")}
         predictions = []
@@ -553,7 +673,7 @@ def iter_evaluation_folds(run_dir, *, fixed_weight=0.5, methods=DEFAULT_PAIR, se
             if meta is None or key != b["sample_id"] or key != meta["sample_id"]:
                 raise ValueError("OOF sample identity mismatch")
             count += 1
-            if any(a[field] != meta[field] or b[field] != meta[field] for field in aligned_fields):
+            if any(a[field] != meta[field] or b[field] != meta[field] for field in _ALIGNED_FIELDS):
                 raise ValueError("Incompatible prediction contracts")
             pa, pb = a["prediction"], b["prediction"]
             result["A"].append({**meta, **a, "model_ready": paired_ready, "method_ready": ready[0]})

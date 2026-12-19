@@ -5,6 +5,15 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 
 
+MARKET_DATA_LOCATIONS = {
+    "etf_daily": (("美股日线", "ETF"), ("T1补充", "美股ETF日线")),
+    "etf_actions": (("美股日线", "ETF企业行动"), ("T1补充", "美股ETF企业行动")),
+    "member_minutes": (("美股分钟线", "成员补充"), ("T1补充", "美股成员分钟线")),
+    "tech_etf_daily": (("美股日线", "ETF", "tiingo-tech-subsector-eod-v1"),
+                       ("T2", "daily", "tiingo-tech-subsector-eod-v1")),
+}
+
+
 def _plain(path):
     try:
         info = path.lstat()
@@ -31,6 +40,17 @@ def safe_child(root, *parts):
             result = result / name
             _plain(result)
     return result
+
+
+def market_data_directory(root, role):
+    """Prefer the published shared collection; keep the original path for legacy roots."""
+    shared_parts, original_parts = MARKET_DATA_LOCATIONS[role]
+    shared = safe_child(root, *shared_parts)
+    if shared.exists():
+        if not shared.is_dir():
+            raise ValueError(f"Expected a shared market data directory: {shared}")
+        return shared
+    return safe_child(root, *original_parts)
 
 
 def check_tree(path):

@@ -17,14 +17,27 @@ def _implementation(*names):
     return {n: storage.file_hash(Path(__file__).parent / (n + ".py")) for n in names}
 
 
-def _verified_manifest(folder, expected):
+def _verified_manifest(folder, expected, *, execution_id=None):
     layout.check_tree(folder)
     manifest = storage.read(folder / "manifest.json")
     if set(manifest["files"]) != set(expected):
         raise ValueError(f"Unexpected artifact members: {folder}")
+    content = hashlib.sha256() if execution_id is not None else None
     for name in expected:
-        if storage.file_hash(folder / name) != manifest["files"][name]:
+        if content is None:
+            member = storage.file_hash(folder / name)
+        else:
+            digest = hashlib.sha256()
+            with (folder / name).open("rb") as stream:
+                while block := stream.read(1024 * 1024):
+                    digest.update(block)
+                    content.update(block)
+            member = digest.hexdigest()
+            content.update(b"\n")
+        if member != manifest["files"][name]:
             raise ValueError(f"Artifact failed integrity check: {folder / name}")
+    if content is not None and content.hexdigest() != execution_id:
+        raise ValueError("execution bundle bytes differ from its frozen content identity")
     return manifest
 
 
@@ -67,10 +80,10 @@ def status():
             "registered_development": study.summary(training)}
 
 
-def _bundle(scope_name, rows, tape):
+def _bundle(scope_name, rows, tape, *, admission=None):
     keys = ("sample_id", "asset", "decision_at", "available_at", "end_at", "benchmark",
             "sector", "market", "trade_eligible", "baseline", "rank")
-    meta = [{k: r[k] for k in keys} for r in rows]
+    meta = [{k: r[k] for k in (*keys, "execution_day", "review", "t6") if k in keys or k in r} for r in rows]
     h = hashlib.sha256()
     for collection in (meta, tape):
         for row in collection:
@@ -78,7 +91,10 @@ def _bundle(scope_name, rows, tape):
         h.update(b"\n")
     folder = LAYOUT.path("results", scope_name, "execution_inputs", h.hexdigest())
     names = ("roster.jsonl", "tape.jsonl")
-    created = storage.publish(folder, lambda temp: _artifact(temp, {"id": folder.name}, {
+    info = {"id": folder.name}
+    if admission is not None:
+        info["admission"] = admission
+    created = storage.publish(folder, lambda temp: _artifact(temp, info, {
         names[0]: meta, names[1]: tape
     }))
     if not created and _verified_manifest(folder, names)["id"] != folder.name:
@@ -133,7 +149,8 @@ def _fit(scope_name, kind, data_root, meter, block_size, spec):
     prepared = perf_counter()
     if {r["delivery_id"] for r in rows} != {spec["delivery_id"]}:
         raise ValueError("Delivery changed after study registration")
-    bundle_id, bundle_bytes = _bundle(scope_name, rows, tape)
+    admission = dict(scope=scope_name, kind=kind, cutoff=cutoff, delivery_id=spec["delivery_id"])
+    bundle_id, bundle_bytes = _bundle(scope_name, rows, tape, admission=admission)
     del tape
     stored = perf_counter()
     fit_result = methods.run_methods(
@@ -179,6 +196,123 @@ def _saved_replay(scope_name, ref, scores, meta, tape, scenario, passive, impl, 
     artifact = Path("replays") / folder.name
     return {"artifact": str(artifact), "metrics": manifest["metrics"],
             "contributions": str(artifact / "contributions.json")}, _payload_bytes(folder, members) if created else 0
+
+
+def _position_execution_admission(folder, scope, bundle_id, cutoff):
+    """Validate physical-domain evidence before hashing or reading execution rows."""
+    import sqlite3
+    from contextlib import closing
+
+    manifest = storage.read(layout.safe_child(folder, "manifest.json"))
+    if manifest.get("id") != bundle_id:
+        raise ValueError("execution input identity differs from its manifest")
+    expected_kind = "real" if scope == "development" else "synthetic"
+    admission = manifest.get("admission")
+    if admission is not None:
+        if (admission.get("scope") != scope or admission.get("kind") != expected_kind
+                or not admission.get("delivery_id") or data._day(admission["cutoff"]) > cutoff):
+            raise ValueError("execution admission does not match the T7 scope or cutoff")
+        return admission
+
+    # Earlier immutable bundles only recorded their payload ID. The original completed
+    # fit bound that ID to an admitted source and cutoff before any execution replay.
+    db = LAYOUT.path("training", scope, "research_trials.sqlite3")
+    if db.is_file():
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as connection:
+            record = connection.execute("""
+                SELECT json_extract(d.spec, '$.cutoff'), json_extract(d.spec, '$.delivery_id')
+                FROM designs d JOIN attempts a ON a.design_id=d.id
+                WHERE d.stage='fit' AND a.status='completed'
+                  AND json_extract(d.spec, '$.protocol.target')='T3'
+                  AND json_extract(a.result, '$.execution_inputs')=?
+                  AND json_extract(a.result, '$.scope')=? AND json_extract(a.result, '$.kind')=?
+                  AND json_extract(d.spec, '$.cutoff')<=?
+                ORDER BY json_extract(d.spec, '$.cutoff') LIMIT 1
+            """, (bundle_id, scope, expected_kind, cutoff)).fetchone()
+        if record and record[1] and data._day(record[0]) <= cutoff:
+            return dict(scope=scope, kind=expected_kind, cutoff=record[0], delivery_id=record[1])
+    raise ValueError("execution bundle lacks a matching frozen scope and cutoff receipt")
+
+
+def evaluate_position(*, scope_name, execution_inputs, run_id, account_id, variant, scenario,
+                      execution_model=account.VOLUME_CAPPED, execution=None):
+    """Replay a chosen T7 allocation against an admitted execution bundle, without fitting models."""
+    import re
+    from . import t7_position
+
+    if (scope_name not in ("engineering", "development") or scenario not in account.COST_SCENARIOS
+            or execution_model not in account.EXECUTION_MODELS
+            or not account_id or variant not in t7_position.VARIANTS
+            or not re.fullmatch("[0-9a-f]{64}", execution_inputs)):
+        raise ValueError("invalid position replay scope, scenario, selection or execution identity")
+    limit = min(data._day(CUTOFF), data.HARD_STOP)
+    position = replay.position_receipt(LAYOUT, scope_name, run_id, cutoff=limit)
+    folder = LAYOUT.path("results", scope_name, "execution_inputs", execution_inputs)
+    admission = _position_execution_admission(folder, scope_name, execution_inputs, position["cutoff"])
+    # Either physical source may have an earlier cutoff. Without certified narrower
+    # partitions it is unsafe to inspect the broader source looking for matching days.
+    if data._day(admission["cutoff"]) != position["cutoff"]:
+        raise ValueError("T7 and execution inputs need a common frozen cutoff before row access")
+    spec = dict(schema="t7-position-account-replay-v2", scope=scope_name, execution_inputs=execution_inputs,
+                admission=admission, position_run=run_id, position_checksum=position["sha256"],
+                account_id=account_id, variant=variant, scenario=scenario, costs=account.COST_SCENARIOS[scenario],
+                execution_model=execution_model,
+                initial_cash=CONFIG["initial_cash_usd"], implementation=_implementation(
+                    "pipeline", "replay", "account", "attribution", "t7_position", "t7_plan"))
+    if execution is not None:
+        from . import m4_intraday
+        checked = m4_intraday.policy(execution["timing"], execution["holding"], execution["rules"],
+                                     position["cutoff"], protection=execution.get("protection"))
+        if execution != checked or execution_model != account.VOLUME_CAPPED:
+            raise ValueError("Invalid frozen T4/T5 policy, clock or execution model")
+        spec["execution"] = execution
+        spec["implementation"].update(_implementation(*m4_intraday.MEMBERS))
+        if "protection" in execution:
+            spec["implementation"].update(_implementation(*m4_intraday.T6_MEMBERS))
+    identity = storage.digest(spec)
+    output = LAYOUT.path("results", scope_name, "replays", identity)
+    names = ("plans.jsonl", "trace.jsonl", "journal.jsonl", "curve.jsonl", "contributions.json")
+
+    def build(temp):
+        rows = storage.read_lines(folder / "roster.jsonl")
+        meta = {row["sample_id"]: row for row in rows}
+        if len(meta) != len(rows):
+            raise ValueError("duplicate frozen position replay sample ID")
+        # T7 still owns all targets. Explicit minute inputs must reproduce their frozen routes.
+        if execution and scope_name == "development":
+            from . import t4_backtest
+            for row in rows:
+                if row.get("execution_day") is not None:
+                    t4_backtest.verify(row, position["cutoff"])
+        panel = (dict(row, fold=1) for row in rows)
+        tape = storage.read_lines(folder / "tape.jsonl")
+        out = replay.replay_t7_publication(panel, meta, tape, project=LAYOUT, scope=scope_name,
+                                           run_id=run_id, account_id=account_id, variant=variant,
+                                           initial_cash=spec["initial_cash"], scenario=scenario,
+                                           cutoff=position["cutoff"], expected_sha256=spec["position_checksum"],
+                                           execution_model=execution_model, execution=execution)
+        contributions = attribution.account_contributions(out["journal"], tape, meta, out["metrics"])
+        _artifact(temp, {"identity": spec, "metrics": out["metrics"]},
+                  {k + ".jsonl": out[k] for k in ("plans", "trace", "journal", "curve")},
+                  {"contributions.json": contributions})
+
+    registration = {"protocol_id": identity, "fit_identity": {"run_id": run_id}, "protocol": spec}
+    with study.track(_study_scope(scope_name), "evaluation", registration) as trial:
+        inputs = _verified_manifest(folder, ("roster.jsonl", "tape.jsonl"), execution_id=execution_inputs)
+        if inputs["id"] != execution_inputs:
+            raise ValueError("execution input identity mismatch")
+        created = storage.publish(output, build)
+        if not created:
+            source = LAYOUT.path("results", scope_name, "t7_position", run_id, "targets.jsonl")
+            if storage.file_hash(source) != position["sha256"]:
+                raise ValueError("T7 publication changed since account replay")
+        result = _verified_manifest(output, names)
+        if result.get("identity") != spec:
+            raise ValueError("T7 account replay identity mismatch")
+        trial.result = {"replay_id": identity, "fit_count": 0}
+    return dict(status="position_replay_complete", scope=scope_name, replay_id=identity,
+                replay_path=str(output), metrics=result["metrics"], created=created,
+                fit_count=0, incremental_bytes=_payload_bytes(output, names) if created else 0)
 
 
 def _attach_traces(scope_name, cases, accounts):

@@ -1,4 +1,4 @@
-"""V1.0 target economics. Returns are fractions (0.01 means 1%)."""
+"""Target economics. Returns and portfolio weights use fractions (0.01 means 1%)."""
 from math import isclose, isfinite
 from datetime import datetime, timedelta, timezone
 
@@ -9,9 +9,15 @@ TARGETS = {
     "T4": ("immediate or 10 minutes later", "immediate execution advantage", "bps", "wait"),
     "T5": ("next session, same review clock", "hold minus sell now", "after-tax wealth", "cash path"),
     "T6": ("5 sessions", "downside and upside excursions", "return", "decision reference"),
-    "T7": ("next 10 minutes", "actual market shares", "shares", "market volume"),
-    "T8": ("5 sessions", "alternative minus maintain", "after-tax wealth", "maintain path"),
+    "T7": ("decision time", "portfolio targets and feasible trade plans", "fraction of NAV and shares",
+           "current account and effective open orders"),
+    "T8": ("frozen evaluation period", "portfolio comparison and component attribution",
+           "account performance", "same-account benchmark"),
 }
+
+
+LEGACY_CAPACITY_LABEL = ("next 10 minutes", "actual market shares", "shares", "market volume")
+LEGACY_ACTION_LABEL = ("5 sessions", "alternative minus maintain", "after-tax wealth", "maintain path")
 
 
 def number(value):

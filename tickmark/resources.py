@@ -50,6 +50,13 @@ class _Memory(ctypes.Structure):
     ]
 
 
+class _ProcessCounters(ctypes.Structure):
+    _fields_ = [("cb", wt.DWORD), ("PageFaultCount", wt.DWORD)] + [
+        (field, ctypes.c_size_t) for field in (
+            "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+            "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage")]
+
+
 class JobMeter:
     """Start once, before loading models. Windows job peak measures committed bytes."""
     def __init__(self):
@@ -79,6 +86,14 @@ class JobMeter:
 
     def snapshot(self):
         result = {"elapsed_s": round(time.perf_counter() - self.start, 5)}
+        if os.name == "nt":
+            counters = _ProcessCounters()
+            counters.cb = ctypes.sizeof(counters)
+            fn = self.kernel.K32GetProcessMemoryInfo
+            fn.argtypes = [wt.HANDLE, ctypes.POINTER(_ProcessCounters), wt.DWORD]
+            if fn(self.kernel.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+                result.update(process_working_set_bytes=counters.WorkingSetSize,
+                              process_peak_working_set_bytes=counters.PeakWorkingSetSize)
         if not self.handle:
             result["measurement_error"] = self.error
             return result
