@@ -40,7 +40,7 @@ def _avg(values):
     return mean(values) if values else None
 
 
-def _bands(path, names, *, comparison_count=None):
+def _bands(path, names, *, comparison_count=None, one_sided=False):
     """Synchronous date-block bootstrap and Bonferroni coverage within one endpoint."""
     import numpy as np
     values = np.asarray(path, dtype=float)
@@ -58,9 +58,10 @@ def _bands(path, names, *, comparison_count=None):
         observed = np.where(usable, values, 0.0)
         totals, counts = observed[indexes].sum(axis=1), usable[indexes].sum(axis=1)
         sample = np.divide(totals, counts, out=np.full_like(totals, np.nan), where=counts > 0)
-        alpha = 0.025 / (len(names) if comparison_count is None else comparison_count)
+        alpha = (0.05 if one_sided else 0.025) / (len(names) if comparison_count is None else comparison_count)
         reports[str(length)] = {
-            method: [float(q) for q in np.quantile(col[np.isfinite(col)], [alpha, 1-alpha])]
+            method: (float(np.quantile(col[np.isfinite(col)], alpha)) if one_sided else
+                     [float(q) for q in np.quantile(col[np.isfinite(col)], [alpha, 1-alpha])])
             if np.isfinite(col).sum() >= 950 else None
             for method, col in zip(names, sample.T, strict=True)
         }

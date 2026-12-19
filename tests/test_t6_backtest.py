@@ -425,7 +425,9 @@ class PortfolioTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "same frozen T7"):
             t8._settings(self.project, changed, "engineering")
         changed = dict(spec, t6_budget_source="another")
-        releases = t8._settings(self.project, changed, "engineering")
+        with self.assertRaisesRegex(ValueError, "family membership"):
+            t8._settings(self.project, changed, "engineering")
+        releases = t8._settings(self.project, spec, "engineering")
         branch = changed["branches"][0]
         with self.assertRaisesRegex(ValueError, "versions differ"):
             t8._registered_sources(self.project, "engineering", changed, branch, releases[branch["run_id"]])

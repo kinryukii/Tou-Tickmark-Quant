@@ -31,7 +31,7 @@ RULES = {
 }
 FEATURE_VERSION = "t1-historical-previous-daily-last30-v1"
 FULL_FEATURE_VERSION = "t1-historical-previous-daily-last30-v2"
-FULL_RULES = {**RULES,
+PREVIOUS_FULL_RULES = {**RULES,
     "feature_sample": "Keep all 13 objects on all calendar decisions with in-bound label horizons; "
                       "the first 61 dates can supply labels to the expanding mean but have no dual-frequency vector.",
     "additional_minute_sources": "Use receipt-bound v1 and v2 backfills only when native sources "
@@ -39,6 +39,14 @@ FULL_RULES = {**RULES,
                                  "prefer v1 over v2 within source. No cross-source stitching.",
 }
 
+FULL_RULES = {**PREVIOUS_FULL_RULES,
+    "additional_minute_sources": "When a native window is unavailable, use receipt-bound incremental, "
+                                 "full-session or intraday files. Require 30 consecutive bars from one file, "
+                                 "one feed, and a matching traded identity for holding records. "
+                                 "Break ties within a feed by path. Historical proxy only.",
+    "supplement_source_order": list(t1_history_minutes.SUPPLEMENT_SOURCES),
+    "supplement_aliases": dict(t1_history_minutes.SOURCE_ALIAS),
+}
 
 
 def _cal_files(root, cutoff):
@@ -71,14 +79,15 @@ def preflight(root, cutoff, *, rules=RULES):
         raise ValueError("T1 historical cutoff crosses the development boundary")
     files = {"calendar": _cal_files(root, cutoff), "daily": daily.inventory(root, cutoff),
              "members": memberships.inventory(root, cutoff), "minutes": minutes.inventory(root, cutoff)}
-    missing = [role for role, paths in files.items() if not paths]
     if rules == FULL_RULES:
         extra, manifests = minutes.supplements(root, cutoff)
         files["minutes"].extend(extra)
         files["minute_supplement_receipts"] = manifests
     elif rules != RULES:
         raise ValueError("Unknown T1 historical rules")
-    role_ids = {role: _inventory_id(root, {role: group}) for role, group in files.items()}
+    missing = [role for role, paths in files.items() if not paths and role != "minute_supplement_receipts"]
+    role_ids = {role: minutes.supplement_identity(root, group) if role == "minute_supplement_receipts"
+                else _inventory_id(root, {role: group}) for role, group in files.items()}
     inventory_id = storage.digest(role_ids)
     identity = storage.digest([MODE, rules, cutoff, inventory_id])
     return {"target": "T1", "scope": "development", "kind": "real", "ready": not missing,
@@ -191,7 +200,7 @@ def prepare(root, state, files, meter, *, rules=RULES):
     if expanded:
         supplement_sha256, manifests = minutes.supplements(root, state["cutoff"])
         if (manifests != files["minute_supplement_receipts"] or not set(supplement_sha256) <= set(files["minutes"])
-                or _inventory_id(root, {"receipts": manifests}) != state["role_ids"]["minute_supplement_receipts"]):
+                or minutes.supplement_identity(root, manifests) != state["role_ids"]["minute_supplement_receipts"]):
             raise ValueError("T1 minute supplement receipt inventory changed")
     pin = minutes.fingerprint(root, files["minutes"], state["cutoff"], include_files=True)
     minute_stats, minute_audit = minutes.aggregate(

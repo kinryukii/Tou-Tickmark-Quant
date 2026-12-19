@@ -37,6 +37,8 @@ class Inventory:
             cycle = self.cycles.setdefault(asset, dict(first_fill=at.isoformat(), deadline=deadline,
                                                       acquired=account.ZERO))
             cycle["acquired"] += account.positive(fill["quantity"])
+        if asset in self.cycles:
+            self.cycles[asset]["last_fill"] = at.isoformat()
         held = ledger.positions.get(asset, account.ZERO)
         if held == 0:
             self.cycles.pop(asset, None)
@@ -140,12 +142,30 @@ def protective_leg(inventory, ledger, asset, original, event, at, factor):
                 precision=original["precision"], limit_price=str(limit), review=review, reason="t6_emergency")
 
 
-def advice(assessment, held, acquired, at):
+def holding_snapshot(account_id, asset, ledger, cycle, commitment=None):
+    """Bind a T5 valuation to the confirmed cycle, tax state and outstanding orders."""
+    if not account_id or not asset or not cycle or not ledger.positions.get(asset):
+        raise ValueError("Missing T5 account or inventory cycle")
+    if account.positive(cycle["acquired"]) < ledger.positions[asset]:
+        raise ValueError("Inconsistent acquired quantity")
+    working = {}
+    if ledger.working_assets:
+        working = {key: vars(order) for key, order in ledger.orders.items() if order.open_quantity}
+    return storage.digest(dict(schema="t5-holding-snapshot-v1", account_id=account_id, asset=asset,
+                               cycle=cycle, positions=ledger.positions, basis=ledger.basis,
+                               realized=ledger.realized_by_year, cash=ledger.cash,
+                               receivables=ledger.receivables, dividends=ledger.dividends,
+                               working=working, commitment=commitment))
+
+
+def advice(assessment, held, acquired, at, *, snapshot_id):
     """Compare alternatives on the same inventory snapshot. T5 does not submit a trade."""
     if not assessment or not held:
         return None
     if timing.instant(assessment["available_at"]) > at or not assessment["id"]:
         raise ValueError("Late or unidentified T5 inventory review")
+    if not snapshot_id or assessment.get("snapshot_id") != snapshot_id:
+        raise ValueError("Stale or unbound T5 holding snapshot; revalue against the current ledger")
     if account.positive(assessment["held"]) != held or held > acquired:
         raise ValueError("T5 review does not describe the confirmed inventory")
     options = {}
@@ -157,7 +177,7 @@ def advice(assessment, held, acquired, at):
     if held not in options or account.ZERO not in options:
         raise ValueError("T5 must compare at least holding and liquidating")
     best = max(options, key=lambda q: (options[q], q))
-    return dict(id=assessment["id"], remaining=str(best), decrease=str(held-best),
+    return dict(id=assessment["id"], snapshot_id=snapshot_id, remaining=str(best), decrease=str(held-best),
                 gain_usd=str(options[best]-options[held]), acquired=str(acquired),
                 exit_fraction=str(1-best/held), actual_cumulative_exit=str(1-held/acquired),
                 suggested_cumulative_exit=str(1-best/acquired))
@@ -172,6 +192,10 @@ class Review:
         self.t5, self.inputs = t5, inputs
         self.commitments = commitments or {}
         self.applied, self.checked = {}, {}
+        self.account_id, self.ledger = None, None
+
+    def bind_account(self, account_id, ledger):
+        self.account_id, self.ledger = account_id, ledger
 
     def funds(self, ledger, nav, prices, equity_limit=1, fee=0):
         if nav is None:
@@ -221,9 +245,12 @@ class Review:
                     reason = "previously_reviewed"
                 else:
                     if (not cycle or timing.instant(cycle["first_fill"]) >= self.at
-                            or timing.instant(assessment["available_at"]) < timing.instant(cycle["first_fill"])):
+                            or timing.instant(assessment["available_at"]) < timing.instant(
+                                cycle.get("last_fill", cycle["first_fill"]))):
                         raise ValueError("No matching prior acquisition cycle")
-                    view = advice(assessment, held, cycle["acquired"], self.at)
+                    snapshot = holding_snapshot(self.account_id, asset, self.ledger, cycle,
+                                                self.commitments.get(asset))
+                    view = advice(assessment, held, cycle["acquired"], self.at, snapshot_id=snapshot)
                     self.checked[key] = digest
                     if view and account.number(view["decrease"]):
                         # Round the sale down, never sell beyond the proposed reduction.

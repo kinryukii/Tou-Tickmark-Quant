@@ -11,13 +11,12 @@ import time
 from pathlib import Path
 import re
 
-from . import data, storage
+from . import data, minute_supplements, storage
 from .layout import market_data_directory, safe_child
+from .minute_supplements import SOURCE_ALIAS, SOURCES as SUPPLEMENT_SOURCES, discover as supplements
 
 SOURCES = ("finnhub_archive", "tiingo_consolidated", "syncster", "tiingo_iex", "yahoo")
-SUPPLEMENT_SOURCES = ("finnhub_archive", "tiingo_24x5")
 SUPPLEMENT_ROOT = "美股分钟线"
-SOURCE_ALIAS = {"syncster_archive": "syncster"}
 RULE = {"sources_first_complete": list(SOURCES), "minute_label": "UTC interval start (assumed for undocumented feeds)",
         "lag_after_complete_seconds": 60, "window": "last 30 regular-session minutes",
         "revision_basis": "historical snapshot; initial broadcast not established",
@@ -140,36 +139,17 @@ def _files(root, cutoff):
                     yield path
 
 
-def supplements(root, cutoff):
-    """Only completed, receipt-bound raw bar files are candidates for the expanded proxy."""
-    files = {}
-    manifests = []
-    for version in (1, 2):
-        parent = safe_child(root, SUPPLEMENT_ROOT, f"开发期分钟补数-2021至2025-v{version}")
-        manifest = safe_child(parent, "补数验收.json")
-        if not manifest.is_file():
-            continue
-        entry = storage.read(manifest)
-        exclusive = data._day(entry["exclusive_observation_cutoff"])
-        if (not entry.get("delivery_id") or exclusive > data.HARD_STOP
-                or (version == 1 and entry.get("kind") != "inventory_backfill")
-                or (version == 2 and entry.get("schema") != "raw-minute-inventory-supplement-v2")):
-            raise ValueError(f"Unverified historical minute supplement receipt: {manifest}")
-        manifests.append(manifest)
-        for output in entry["outputs"]:
-            relative = output["path"].replace("\\", "/")
-            match = re.fullmatch(r"year=(202[1-5])/新增一分钟行情[.]parquet", relative)
-            if not match or match[1] + "-01-01" >= min(cutoff, exclusive):
-                continue
-            path = safe_child(parent, *relative.split("/"))
-            checksum = output["sha256"]
-            if path in files or not re.fullmatch(r"[0-9a-f]{64}", checksum) or output["rows"] < 1:
-                raise ValueError(f"Invalid historical minute supplement partition: {path}")
-            first, last, _, _ = _bounds(path, min(cutoff, exclusive))
-            if first is None or first[:4] != match[1] or last[:4] != match[1]:
-                raise ValueError(f"Minute supplement partition does not match its receipt year: {path}")
-            files[path] = checksum
-    return files, manifests
+def is_supplement(path):
+    return path.parent.parent.name.startswith("开发期分钟补数-")
+
+
+def supplement_identity(root, receipts):
+    """Bind the source policy and the supplier's actual commitments, not just file times."""
+    return storage.digest({
+        "reader": storage.file_hash(Path(minute_supplements.__file__)),
+        "receipts": [(path.relative_to(root).as_posix(), storage.file_hash(path))
+                     for path in sorted(receipts)],
+    })
 
 
 def inventory(root, cutoff=data.HARD_STOP):
@@ -263,6 +243,8 @@ def _observe(stream, dates, windows, members, key, seen, counters, hint, row_gro
     expression = _selection(dates, windows)
     if hint:
         expression = expression & (ds.field(key) == hint)
+    if supplement and key == "holding_cusip":
+        expression &= ds.field(key) == ds.field("traded_cusip")
     columns = [key, "session", "source", "ts", "open", "close"]
     if not row_groups:
         return
@@ -312,7 +294,7 @@ def _observe(stream, dates, windows, members, key, seen, counters, hint, row_gro
             continue
         rank = source_order.index(source)
         if supplement:
-            # Preserve every complete native window; v1 wins a tie with v2 for the same feed.
+            # Native windows win. Within one supplemental feed the first complete file in path order wins.
             rank += len(SOURCES)
         current = seen.get((day, asset))
         if current is not None and current[0] <= rank:
@@ -348,6 +330,8 @@ def aggregate(root, days, calendar, members, *, cutoff=data.HARD_STOP, paths=Non
         relative = candidate.relative_to(root).as_posix()
         path = safe_child(root, *candidate.relative_to(root).parts)
         source_hash = supplement_sha256.get(path)
+        if is_supplement(path) != (source_hash is not None):
+            raise ValueError(f"Historical minute supplement requires a matching supplier receipt: {relative}")
         with _verified_version(path, cutoff) as (stream, (first, last, key, groups), content, _):
             if first is None:
                 raise ValueError("Empty historical minute partition")

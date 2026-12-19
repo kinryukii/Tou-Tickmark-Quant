@@ -170,20 +170,20 @@ def _fit(scope_name, kind, data_root, meter, block_size, spec):
         "resources_after_fit": meter.snapshot(), "incremental_bytes": fit_result["incremental_bytes"] + bundle_bytes}
 
 
-def _saved_replay(scope_name, ref, scores, meta, tape, scenario, passive, impl, *, sector_neutral=False):
+def _saved_replay(scope_name, ref, scores, meta, tape, scenario, passive, impl, *, cutoff, sector_neutral=False):
     # Merge variants/reruns which actually generated an identical execution signal.
     h = hashlib.sha256()
     for r in scores:
         h.update(storage.encode([r["sample_id"], r["fold"], r["model_ready"],
                                  None if passive else r["prediction"],
                                  None if passive else r.get("missing_reason")]) + b"\n")
-    key = {"execution_inputs": ref["execution_inputs"], "signal": h.hexdigest(),
+    key = {"execution_inputs": ref["execution_inputs"], "signal": h.hexdigest(), "cutoff": cutoff,
            "cost": scenario, "passive": passive, "sector_neutral": sector_neutral, "initial_cash": CONFIG["initial_cash_usd"],
            "implementation": impl}
     folder = LAYOUT.path("results", scope_name, "replays", storage.digest(key))
     def build(temp):
         out = replay.replay_scores(scores, meta, tape, initial_cash=CONFIG["initial_cash_usd"],
-                                   scenario=scenario, passive=passive, sector_neutral=sector_neutral)
+                                   scenario=scenario, passive=passive, sector_neutral=sector_neutral, cutoff=cutoff)
         contributions = attribution.account_contributions(out["journal"], tape, meta, out["metrics"])
         _artifact(temp, {"identity": key, "metrics": out["metrics"]},
                   {name + ".jsonl": out[name] for name in ("trace", "journal", "curve")},
@@ -235,12 +235,12 @@ def _position_execution_admission(folder, scope, bundle_id, cutoff):
 
 
 def evaluate_position(*, scope_name, execution_inputs, run_id, account_id, variant, scenario,
-                      execution_model=account.VOLUME_CAPPED, execution=None):
+                      execution_model=account.VOLUME_CAPPED, execution=None, reproduce=False, t4_runtime=None):
     """Replay a chosen T7 allocation against an admitted execution bundle, without fitting models."""
     import re
     from . import t7_position
 
-    if (scope_name not in ("engineering", "development") or scenario not in account.COST_SCENARIOS
+    if (scope_name not in ("engineering", "development") or scenario not in t7_position.POSITION_COSTS
             or execution_model not in account.EXECUTION_MODELS
             or not account_id or variant not in t7_position.VARIANTS
             or not re.fullmatch("[0-9a-f]{64}", execution_inputs)):
@@ -255,10 +255,19 @@ def evaluate_position(*, scope_name, execution_inputs, run_id, account_id, varia
         raise ValueError("T7 and execution inputs need a common frozen cutoff before row access")
     spec = dict(schema="t7-position-account-replay-v2", scope=scope_name, execution_inputs=execution_inputs,
                 admission=admission, position_run=run_id, position_checksum=position["sha256"],
-                account_id=account_id, variant=variant, scenario=scenario, costs=account.COST_SCENARIOS[scenario],
+                account_id=account_id, variant=variant, scenario=scenario, costs=t7_position.POSITION_COSTS[scenario],
                 execution_model=execution_model,
                 initial_cash=CONFIG["initial_cash_usd"], implementation=_implementation(
                     "pipeline", "replay", "account", "attribution", "t7_position", "t7_plan"))
+    if t4_runtime is not None:
+        from . import t4_routing
+        if not execution or execution["timing"] != t4_routing.GROUPED:
+            raise ValueError("T4 runtime requires grouped minute execution")
+        spec["t4_runtime"] = t4_routing.core.runtime_identity(t4_runtime)
+    if variant in t7_position.THEORY_VARIANTS:
+        if execution is not None:
+            raise ValueError("Theory V1 uses scheduled execution only")
+        spec["implementation"].update(_implementation("t7_review", "t7_theory", "t7_v1"))
     if execution is not None:
         from . import m4_intraday
         checked = m4_intraday.policy(execution["timing"], execution["holding"], execution["rules"],
@@ -273,7 +282,7 @@ def evaluate_position(*, scope_name, execution_inputs, run_id, account_id, varia
     output = LAYOUT.path("results", scope_name, "replays", identity)
     names = ("plans.jsonl", "trace.jsonl", "journal.jsonl", "curve.jsonl", "contributions.json")
 
-    def build(temp):
+    def calculate():
         rows = storage.read_lines(folder / "roster.jsonl")
         meta = {row["sample_id"]: row for row in rows}
         if len(meta) != len(rows):
@@ -290,8 +299,12 @@ def evaluate_position(*, scope_name, execution_inputs, run_id, account_id, varia
                                            run_id=run_id, account_id=account_id, variant=variant,
                                            initial_cash=spec["initial_cash"], scenario=scenario,
                                            cutoff=position["cutoff"], expected_sha256=spec["position_checksum"],
-                                           execution_model=execution_model, execution=execution)
+                                           execution_model=execution_model, execution=execution, t4_runtime=t4_runtime)
         contributions = attribution.account_contributions(out["journal"], tape, meta, out["metrics"])
+        return out, contributions
+
+    def build(temp):
+        out, contributions = calculate()
         _artifact(temp, {"identity": spec, "metrics": out["metrics"]},
                   {k + ".jsonl": out[k] for k in ("plans", "trace", "journal", "curve")},
                   {"contributions.json": contributions})
@@ -301,6 +314,8 @@ def evaluate_position(*, scope_name, execution_inputs, run_id, account_id, varia
         inputs = _verified_manifest(folder, ("roster.jsonl", "tape.jsonl"), execution_id=execution_inputs)
         if inputs["id"] != execution_inputs:
             raise ValueError("execution input identity mismatch")
+        if reproduce and not output.is_dir():
+            raise ValueError("Reproduction requires an existing replay")
         created = storage.publish(output, build)
         if not created:
             source = LAYOUT.path("results", scope_name, "t7_position", run_id, "targets.jsonl")
@@ -309,7 +324,18 @@ def evaluate_position(*, scope_name, execution_inputs, run_id, account_id, varia
         result = _verified_manifest(output, names)
         if result.get("identity") != spec:
             raise ValueError("T7 account replay identity mismatch")
-        trial.result = {"replay_id": identity, "fit_count": 0}
+        if reproduce:
+            rerun, contributions = calculate()
+            for component in ("plans", "trace", "journal", "curve"):
+                check = hashlib.sha256()
+                for row in rerun[component]:
+                    check.update(storage.encode(row) + b"\n")
+                if check.hexdigest() != result["files"][component+".jsonl"]:
+                    raise ValueError("Recomputed account differs: " + component)
+            if (storage.digest(rerun["metrics"]) != storage.digest(result["metrics"])
+                    or storage.digest(contributions) != storage.digest(storage.read(output/"contributions.json"))):
+                raise ValueError("Recomputed metrics or attribution differ")
+        trial.result = {"replay_id": identity, "fit_count": 0, "reproduced": reproduce}
     return dict(status="position_replay_complete", scope=scope_name, replay_id=identity,
                 replay_path=str(output), metrics=result["metrics"], created=created,
                 fit_count=0, incremental_bytes=_payload_bytes(output, names) if created else 0)
@@ -356,6 +382,8 @@ def evaluate(ref, meter, *, fixed_weight=study.PLANNED_FIXED_WEIGHT):
 def _evaluate(ref, scope_name, meter, fixed_weight, trial):
     start = perf_counter()
     folder = LAYOUT.path("results", scope_name, "execution_inputs", ref["execution_inputs"])
+    cutoff = _position_execution_admission(folder, scope_name, ref["execution_inputs"],
+                                           min(CUTOFF, data.HARD_STOP))["cutoff"]
     if _verified_manifest(folder, ("roster.jsonl", "tape.jsonl"))["id"] != folder.name:
         raise ValueError("Execution input identity mismatch")
     meta = {r["sample_id"]: r for r in storage.read_lines(folder / "roster.jsonl")}
@@ -384,7 +412,7 @@ def _evaluate(ref, scope_name, meter, fixed_weight, trial):
                 variants[etf] = (scores["A"], etf)
         group = {}
         for name, (rows, passive) in variants.items():
-            entry, size = _saved_replay(scope_name, ref, rows, meta, tape, scenario, passive, impl)
+            entry, size = _saved_replay(scope_name, ref, rows, meta, tape, scenario, passive, impl, cutoff=cutoff)
             group[name] = entry
             new_count += int(size > 0)
             new_bytes += size
@@ -393,7 +421,7 @@ def _evaluate(ref, scope_name, meter, fixed_weight, trial):
         neutral = {}
         for name, rows in {**scores, "past_20_session_peer_strength": simple}.items():
             entry, size = _saved_replay(scope_name, ref, rows, meta, tape, scenario, None,
-                                        impl, sector_neutral=True)
+                                        impl, cutoff=cutoff, sector_neutral=True)
             neutral[name] = entry
             new_count += int(size > 0)
             new_bytes += size
@@ -410,6 +438,7 @@ def _evaluate(ref, scope_name, meter, fixed_weight, trial):
         for etf in sorted({"SPY", "QQQ"} - available_assets):
             unavailable[f"{scenario}/unrestricted/{etf}"] = ["benchmark_tape_absent"]
     spec = {**ref, "study_evaluation_id": trial.key, "fixed_weight": fixed_weight, "initial_cash": CONFIG["initial_cash_usd"],
+            "cutoff": cutoff,
             "implementation": _implementation("pipeline", "evaluation", "replay", "account", "attribution", "methods")}
     report = {"identity": spec, "research_use": "engineering_fixture" if ref["kind"] == "synthetic" else "development_only",
               "selection": {"classification": trial.classification, "primary_endpoint": study.PRIMARY,

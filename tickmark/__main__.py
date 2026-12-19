@@ -223,7 +223,7 @@ def main():
     position.add_argument("--position-run", required=True, help="published T7 run identity")
     position.add_argument("--account-id", required=True)
     position.add_argument("--variant", choices=t7_position.VARIANTS, required=True)
-    position.add_argument("--cost", choices=tuple(account.COST_SCENARIOS), required=True)
+    position.add_argument("--cost", choices=tuple(t7_position.POSITION_COSTS), required=True)
     position.add_argument("--execution-model", choices=account.EXECUTION_MODELS, default=account.VOLUME_CAPPED,
                           help="price_only assumes uncapped fills at the quote subject to the frozen order limits")
     formal = cmd.add_parser("t8-formal-preflight", help="validate the explicitly named T8 formal registration metadata")
@@ -496,8 +496,15 @@ def main():
         def public_entry(target):
             spec = registry.component(target)
             if target == "T5":
+                from . import t5_train_plan
                 spec["training_plan"] = {
-                    "id": "T5-V4", "status": "design_only",
+                    "id": "T5-V4", "status": "development",
+                    "development": dict(t5_train_plan.public(),
+                        entry="python -B -m tickmark.t5_train --gbr-workers 4",
+                        verifier=t5_train_plan.VERIFY, event_clock="t5-simple-event-asof-v2",
+                        policy_preflight="python -B -m tickmark.t5_train_speed scenario A B C",
+                        policy_performance="python -B -m tickmark.t5_r2_bench scenario A B C",
+                        policy_entry="python -B -m tickmark.t5_r2 --gbr-workers 4 --workers 2"),
                     "contract": "docs/target-contracts.md#t5-v4",
                     "purpose": "value existing shares and recommend remaining quantity to T7",
                     "historical_control": "hold vs sell now, next session same clock, after tax USD",
@@ -511,7 +518,7 @@ def main():
                                  "adverse_path", "mature_oof_squared_error"],
                     },
                     "remaining_fractions": [[0, 1], [0, 0.5, 1], [0, 0.25, 0.5, 0.75, 1]],
-                    "b_nav_fractions": [0.0005, 0.001, 0.002, 0.004, 0.008],
+                    "b_nav_fractions": t5_train_plan.BS,
                     "routes": {
                         "T5-V4-A": "control: fixed b, selected fixed b and calibrated fixed b",
                         "T5-V4-B": "candidate: state-dependent b, shallow policy tree first",

@@ -15,7 +15,10 @@ MANIFEST = "tickmark-t7-position-delivery-v1.json"
 ROLE = "t7_position"
 METHODS = ("equal", "rank_tilt")
 BUDGET_MODES = ("fixed", "dynamic")
-VARIANTS = tuple(f"{mode}_{method}" for mode in BUDGET_MODES for method in METHODS)
+THEORY_MODES = ("proportional", "v1")
+THEORY_VARIANTS = tuple(f"{m}_equal" for m in THEORY_MODES)
+VARIANTS = tuple(f"{mode}_{method}" for mode in BUDGET_MODES for method in METHODS) + THEORY_VARIANTS
+POSITION_COSTS = {**account.COST_SCENARIOS, "zero": {"slippage_bps": "0", "fee_bps": "0"}}
 SOURCES = ("account", "universe", "T1", "T2", "T3", "T6")
 TOLERANCE = Decimal("1e-12")
 PROVIDED_BUDGET = "provided_equity_budget_v1"
@@ -156,11 +159,61 @@ def _budget_policy(manifest):
     return policy
 
 
-def _directions(policy, row, sources, input_at, cutoff=data.HARD_STOP):
+def _unique_values(pairs):
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise ValueError("Duplicate key in T7 allocation input")
+    return values
+
+
+def technology_assignments(row, themes):
+    """One budget destination for each investable XLK nomination, never a guessed theme."""
+    from . import t3_peer_groups
+    if len(set(themes)) != len(themes) or set(themes) - set(t3_peer_groups.ANCHORS):
+        raise ValueError("Unknown or repeated allocation theme")
+    sectors, scores = row["sectors"], row.get("scores")
+    required = {a for a, sector in sectors.items() if sector == "XLK"
+                and (scores is None or (scores.get(a) is not None and _number(scores[a]) > 0))}
+    assigned = row.get("technology_groups", {})
+    if not isinstance(assigned, dict) or not required <= assigned.keys():
+        raise ValueError("Missing unique technology assignment for an XLK nomination")
+    if any(sectors.get(a) != "XLK" or name not in themes for a, name in assigned.items()):
+        raise ValueError("Unknown theme or assignment outside XLK")
+    if assigned and scores is not None:
+        _name(row.get("technology_source"))
+        if _stamp(row.get("technology_available_at")) > _stamp(row["available_at"]):
+            raise ValueError("Technology assignment unavailable at the decision")
+    return assigned
+
+
+def _verified_states(project, key, sources, scope, cutoff):
+    """Authenticate contexts against the dated T12 release once, not row-supplied ages."""
+    from . import t12_backtest as preset, t12_backtest_signals as signals
+    if scope != preset.SCOPE or cutoff != signals.END:
+        raise ValueError("Shared development release must match the T7 scope and cutoff")
+    spec, calendar, _ = preset.load(project, key)
+    if spec["sources"] != {k: sources[k] for k in ("T1", "T2")}:
+        raise ValueError("Different T1/T2 release than the T7 manifest")
+    return {day["as_of"]: storage.digest(dict(day, sources=spec["sources"]))
+            for day in signals.read(project, key, spec, calendar)}
+
+
+def _nomination_groups(row):
+    groups = {s: [] for s in sorted(set(row["sectors"].values()))}
+    for asset, score in sorted(row["scores"].items()):
+        if score is not None:
+            groups[row["sectors"][asset]].append([asset, _number(score) > 0])
+    return groups
+
+
+def _directions(policy, row, sources, input_at, cutoff=data.HARD_STOP, *, verified_states=None):
     """T7.1 and T7.2 use the existing hierarchy equations, without modifying T1--T3 outputs."""
     from . import t7_hierarchy
     cutoff = min(data._day(cutoff), data.HARD_STOP)
     state = row["allocation_context"]
+    context_id = storage.digest(state)
+    if verified_states is not None and verified_states.get(state["as_of"]) != context_id:
+        raise ValueError("Allocation context differs from the verified T1/T2 calendar or signals")
     if (state["sources"] != {k: sources[k] for k in ("T1", "T2")}
             or _stamp(state["as_of"]) != _stamp(row["as_of"]) or _stamp(state["as_of"]) > input_at):
         raise ValueError("Mismatched T1/T2 source or decision clock")
@@ -194,8 +247,14 @@ def _directions(policy, row, sources, input_at, cutoff=data.HARD_STOP):
         return result
 
     industry = state["T2"]["industry"]
-    if industry and (_stamp(industry["decision_at"]) > input_at or industry["age_sessions"] not in (0, 1)):
-        raise ValueError("Unavailable industry snapshot")
+    if industry is not None:
+        decision = _stamp(industry["decision_at"])
+        age = industry["age_sessions"]
+        if (decision > input_at or type(age) is not int or age not in (0, 1)
+                or industry.get("session", decision[:10]) != decision[:10]
+                or (age == 0 and decision[:10] != input_at[:10])
+                or (age == 1 and verified_states is None)):
+            raise ValueError("Unavailable industry snapshot")
     budgets = allocate(equity, policy["directions"], industry["ranks"] if industry else {})
     parent = dict(budgets)
     if policy["themes"]:
@@ -205,9 +264,9 @@ def _directions(policy, row, sources, input_at, cutoff=data.HARD_STOP):
                      or not _stamp(tech["execution_start"]) <= _stamp(tech["end_at"])
                      or _stamp(tech["end_at"])[:10] >= cutoff):
             raise ValueError("Unavailable technology snapshot")
-        assigned = row.get("technology_groups", {})
-        if any(sectors.get(a) != "XLK" or name not in policy["themes"] for a, name in assigned.items()):
-            raise ValueError("A theme cannot claim another industry's nomination")
+        if tech and forecast and any(_stamp(tech[k]) != _stamp(forecast[k]) for k in ("execution_start", "end_at")):
+            raise ValueError("T1/T2 execution windows differ")
+        assigned = technology_assignments(row, policy["themes"])
         sectors.update(assigned)
         if "XLK" in budgets:
             quota = budgets.pop("XLK")
@@ -215,9 +274,23 @@ def _directions(policy, row, sources, input_at, cutoff=data.HARD_STOP):
             budgets.update(allocate(quota, policy["themes"], themes))
     if market is None:
         budgets = {}
-    evidence = dict(allocation_context_id=storage.digest(state), missing_market=market is None,
+    reasons = {}
+    if market is None:
+        reasons["market"] = "missing_forecast"
+    elif equity == 0:
+        reasons["market"] = "zero_equity_budget"
+    for name in missing:
+        reasons[name] = "missing_rank"
+    for name, amount in budgets.items():
+        scores = [v for a, v in row.get("scores", {}).items() if sectors.get(a) == name and v is not None]
+        if amount and not any(_number(v) > 0 for v in scores):
+            reasons[name] = "nonpositive_nomination" if scores else "missing_nomination"
+    evidence = dict(allocation_context_id=context_id, missing_market=market is None, cash_reasons=reasons,
                     missing_directions=missing, parent_budgets={k: float(v) for k,v in parent.items()},
                     equity_limit=float(policy["max_equity_weight"]))
+    if policy["themes"] and row.get("technology_groups"):
+        evidence.update(technology_groups=assigned, technology_source=row.get("technology_source"),
+                        technology_available_at=row.get("technology_available_at"))
     return equity, evidence, sectors, budgets
 
 
@@ -248,10 +321,10 @@ def _dynamic_budget(policy, row, sources, input_at):
     return equity, {"stress_as_of": as_of, "stress_available_at": available, "full_equity_loss": float(loss)}
 
 
-def _delivery(root, cutoff, kind):
+def _delivery(root, cutoff, kind, manifest_name=MANIFEST):
     if data._day(cutoff) > data.HARD_STOP:
         raise ValueError("T7 cutoff exceeds development boundary")
-    manifest = storage.read(layout.safe_child(root, MANIFEST))
+    manifest = storage.read(layout.safe_child(root, manifest_name))
     if manifest["schema"] != SCHEMA or manifest["kind"] != kind:
         raise ValueError("wrong T7 position delivery schema or kind")
     limit = min(data._day(manifest["exclusive_cutoff"]), cutoff)
@@ -259,6 +332,9 @@ def _delivery(root, cutoff, kind):
     for key in SOURCES:
         _name(sources[key])
     _weight(manifest["fixed_equity_budget"])
+    if "theory" in manifest:
+        from . import t7_theory
+        t7_theory.validate(manifest)
     _budget_policy(manifest)
     if "planning" in manifest:
         from . import t7_plan
@@ -287,16 +363,25 @@ def _delivery(root, cutoff, kind):
     return manifest, parts, limit
 
 
+def _variants(delivery):
+    return (("equal",), THEORY_MODES) if "theory" in delivery else (METHODS, BUDGET_MODES)
+
+
 def _publish(project, scope, delivery, parts, limit):
     from . import t7_plan
     policy = _budget_policy(delivery)
-    recipe = {"schema": SCHEMA, "methods": list(METHODS), "budget_modes": list(BUDGET_MODES),
+    methods, modes = _variants(delivery)
+    recipe = {"schema": SCHEMA, "methods": list(methods), "budget_modes": list(modes),
               "scope": scope, "available_at_basis": "decision_clock_asof_rule", "dynamic_budget_policy": policy,
               "cutoff": limit, "delivery_id": storage.digest(delivery),
               "implementation": [storage.file_hash(module.__file__) for module in (t7_plan, account)] + [storage.file_hash(__file__)]}
     if policy["rule"] == DIRECTION_BUDGET:
-        from . import t7_hierarchy
-        recipe["implementation"].append(storage.file_hash(t7_hierarchy.__file__))
+        from . import t7_hierarchy, t12_backtest, t12_backtest_signals
+        recipe["implementation"].extend(storage.file_hash(m.__file__) for m in
+                                         (t7_hierarchy, t12_backtest, t12_backtest_signals))
+    if "theory" in delivery:
+        from . import t7_theory
+        recipe["implementation"].append(storage.file_hash(t7_theory.__file__))
     identity = storage.digest(recipe)
     folder = project.path("results", scope, ROLE, identity)
     if folder.is_dir():
@@ -308,6 +393,7 @@ def _publish(project, scope, delivery, parts, limit):
         count = 0
         seen = set()
         planning = delivery.get("planning")
+        allocation_plan = verified_states = None
         with ExitStack() as files:
             out = files.enter_context((temp / "targets.jsonl").open("wb"))
             plans = files.enter_context((temp / "plans.jsonl").open("wb")) if planning else None
@@ -316,7 +402,7 @@ def _publish(project, scope, delivery, parts, limit):
                 with location.open("rb") as src:
                     for line in src:
                         hasher.update(line)
-                        row = json.loads(line)
+                        row = json.loads(line, object_pairs_hook=_unique_values)
                         clock = _stamp(row["as_of"])
                         observed = _stamp(row["available_at"])
                         if not (part["first"] <= clock[:10] <= part["last"] and
@@ -335,22 +421,38 @@ def _publish(project, scope, delivery, parts, limit):
                         directions = None
                         assignments = row["sectors"]
                         if policy["rule"] == DIRECTION_BUDGET:
+                            key = _name(row.get("allocation_plan"))
+                            if allocation_plan is None:
+                                allocation_plan = key
+                                verified_states = _verified_states(project, key, delivery["sources"], scope, limit)
+                            elif key != allocation_plan:
+                                raise ValueError("T12 plan changed across T7 decisions")
                             dynamic, evidence, assignments, directions = _directions(
-                                policy, row, delivery["sources"], observed, limit)
+                                policy, row, delivery["sources"], observed, limit, verified_states=verified_states)
+                            evidence["allocation_plan"] = key
                         else:
                             dynamic, evidence = _dynamic_budget(policy, row, delivery["sources"], observed)
                         budgets = (("fixed", "fixed_equity_budget", _weight(delivery["fixed_equity_budget"]), {}),
                                    ("dynamic", policy["rule"], dynamic, evidence))
+                        if "theory" in delivery:
+                            inputs = t7_theory.context(delivery, row)
+                            directions = inputs["theory"]["budgets"]
+                            budgets = [(mode, "fixed_direction_v1", _weight(delivery["fixed_equity_budget"]), inputs)
+                                       for mode in modes]
                         for mode, rule, budget, inputs in budgets:
-                            for method in METHODS:
+                            for method in methods:
+                                membership = assignments if mode == "dynamic" else row["sectors"]
                                 proposal = make_target(
                                     acct, clock, row["scores"], equity_budget=budget,
-                                    method=method, sectors=assignments if mode == "dynamic" else row["sectors"],
-                                    direction_budgets=directions if mode == "dynamic" else None)
+                                    method=method, sectors=membership,
+                                    direction_budgets=directions if mode != "fixed" else None)
                                 proposal.update(variant=f"{mode}_{method}", delivery_id=recipe["delivery_id"],
                                                 run_id=identity, sources=delivery["sources"], scope=scope,
                                                 available_at=clock, budget_rule=rule,
+                                                direction_membership_id=storage.digest(membership),
                                                 requested_equity_budget=float(budget), **inputs)
+                                if mode == "fixed" and "theory" not in delivery:
+                                    proposal["nomination_groups"] = _nomination_groups(row)
                                 out.write(storage.encode(proposal) + b"\n")
                                 if plans is not None:
                                     plans.write(storage.encode(t7_plan.make_plan(proposal, book, **plan_inputs)) + b"\n")
@@ -359,7 +461,7 @@ def _publish(project, scope, delivery, parts, limit):
                     raise ValueError("T7 partition changed after freeze")
         if not count:
             raise ValueError("T7 delivery contained no account decisions")
-        n = count * len(VARIANTS)
+        n = count * len(methods) * len(modes)
         storage.write(temp / "receipt.json", dict(recipe, run_id=identity, decisions=count, targets=n,
                       sha256=storage.file_hash(temp / "targets.jsonl"), fit_count=0,
                       plan_status="plans_generated" if planning else "target_only_no_account_inputs",
@@ -409,7 +511,7 @@ def _fixture(root):
                                    sha256=storage.file_hash(path))]))
 
 
-def command(action):
+def command(action, *, manifest_name=MANIFEST):
     from . import pipeline, study, t7_plan
     if action not in ("status", "train", "acceptance"):
         raise ValueError("unsupported T7 position action")
@@ -422,21 +524,26 @@ def command(action):
         root = project.path("training", scope, "fixtures", "t7-position-" + storage.file_hash(__file__)[:16])
         storage.publish(root, _fixture)
     state = dict(target="T7", schema=SCHEMA, scope=scope, fit_count=0, ready=False, observation_rows_read=0)
-    if not layout.safe_child(root, MANIFEST).is_file():
-        return dict(state, status="waiting_for_data", missing=[MANIFEST]), (0 if action == "status" else 2)
+    if not layout.safe_child(root, manifest_name).is_file():
+        return dict(state, status="waiting_for_data", missing=[manifest_name]), (0 if action == "status" else 2)
     try:
-        delivery, parts, limit = _delivery(root, pipeline.CUTOFF, kind)
+        delivery, parts, limit = _delivery(root, pipeline.CUTOFF, kind, manifest_name)
     except (OSError, KeyError, TypeError, ValueError) as exc:
         return dict(state, status="invalid_t7_position_delivery", missing=[str(exc)]), 2
     state.update(status="manifest_ready", ready=True, cutoff=limit, delivery_id=storage.digest(delivery),
                  dynamic_budget_policy=_budget_policy(delivery), plan_inputs_declared="planning" in delivery)
     if action == "status":
         return state, 0
+    methods, modes = _variants(delivery)
     plan = dict(target="T7", delivery_id=state["delivery_id"], schema=SCHEMA,
-                methods=list(METHODS), mode="deterministic_rule", cutoff=limit,
-                budget_modes=list(BUDGET_MODES), fixed_equity_budget=delivery["fixed_equity_budget"],
+                methods=list(methods), mode="deterministic_rule", cutoff=limit,
+                budget_modes=list(modes), fixed_equity_budget=delivery["fixed_equity_budget"],
                 dynamic_budget_policy=state["dynamic_budget_policy"],
                 implementation=[storage.file_hash(module.__file__) for module in (t7_plan, account)] + [storage.file_hash(__file__)])
+    if "theory" in delivery:
+        from . import t7_theory
+        plan["theory"] = delivery["theory"]
+        plan["implementation"].append(storage.file_hash(t7_theory.__file__))
     with study.track(project.scope("training", scope), "fit", {"protocol": plan}) as trial:
         result = _publish(project, scope, delivery, parts, limit)
         trial.result = {"run_id": result["run_id"], "fit_count": 0}
@@ -456,7 +563,7 @@ def command(action):
             raise ValueError("T7 synthetic equity budget or publication clock disagrees with its rule")
         plans = {p["variant"]: p for p in storage.read_lines(result["plans_path"])}
         fixed = plans["fixed_equal"]["legs"]
-        if (set(plans) != set(VARIANTS) or fixed["B"]["side"] != "sell"
+        if (set(plans) != set(expected) or fixed["B"]["side"] != "sell"
                 or account.number(fixed["B"]["planned_quantity"]) != 5
                 or fixed["A"]["side"] != "buy" or account.number(fixed["A"]["planned_quantity"]) != 20
                 or repeat["plans_sha256"] != result["plans_sha256"]):

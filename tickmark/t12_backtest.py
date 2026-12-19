@@ -122,10 +122,13 @@ def resolve(project, reference):
     sectors = [s for s in delivery["symbols"] if s != "SPY"]
     if len(sectors) != 11 or set(t3_spec["policy"]["groups"]) - set(grid["anchors"]) - set(sectors):
         raise ValueError("Unrouted T3 group")
+    from . import t12_backtest_signals as signals
     calendar = ctx.ready[1]["calendar"]
     span = {k: grid[k] for k in ("first_clock", "last_clock", "oof_sessions", "calendar_hash")}
+    span["sessions_hash"] = storage.digest(signals.session_files(project))
     impl = pipeline._implementation("t12_backtest", "t12_backtest_signals", "t1_anchor", "t1_fit",
-                                    "t2_etf_state", "t2_training", "t7_hierarchy_inputs")
+                                    "t2_etf_state", "t2_training", "t7_hierarchy_inputs",
+                                    "t1_history", "t2_etf_legacy")
     market = dict(snapshot=snapshot, forecast=own, cash_binding=cash, market=inputs["market"],
                   states_sha256=inputs["states"])
     sector = dict(fit=receipt, routing=route, linkage=inputs["reference"], index=inputs["reference_manifest"],
@@ -188,11 +191,23 @@ def pair(requests, signals):
         yield request, day
 
 
-def allocation_rows(project, key, book, account_id, budget):
-    """Opt-in T7 input. Preserve the unmodified T3 nominations and both dated upstream identities."""
+def allocation_rows(project, key, book, account_id, budget, *, themes=(), technology_groups=None):
+    """Supply explicit, dated XLK assignments keyed by decision. Never infer them from ETF ranks."""
+    from . import t7_position
     spec, calendar, _ = load(project, key)
+    if technology_groups is not None and not themes:
+        raise ValueError("Technology assignments need registered themes")
     for request, day in _paired_rows(project, key, book, account_id, budget, spec, calendar):
-        yield dict(request, available_at=day["as_of"], allocation_context=dict(day, sources=spec["sources"]))
+        at = day["as_of"]
+        row = dict(request, available_at=at, allocation_plan=key,
+                   allocation_context=dict(day, sources=spec["sources"]))
+        if themes:
+            snapshot = (technology_groups or {}).get(at)
+            if snapshot is not None:
+                row.update(technology_groups=snapshot["groups"], technology_available_at=snapshot["available_at"],
+                           technology_source=snapshot["source"])
+            t7_position.technology_assignments(row, themes)
+        yield row
 
 
 def registrations(project, key, *, t6_source, t7_runs, execution_inputs, account_id, end_at):

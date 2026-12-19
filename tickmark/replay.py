@@ -15,6 +15,16 @@ def _utc(value):
     return dt.astimezone(timezone.utc)
 
 
+def _execution_report(value, earliest, cutoff):
+    """No order outcome may be used on or beyond the exclusive development cutoff."""
+    confirmed = _utc(value)
+    if confirmed < earliest:
+        raise ValueError("execution report precedes its completed window")
+    if confirmed.date().isoformat() >= cutoff:
+        raise ValueError("execution report reaches the exclusive cutoff")
+    return confirmed
+
+
 def _values(snapshot):
     return {k: float(v) for k, v in snapshot.items() if isinstance(v, D)}
 
@@ -91,13 +101,13 @@ def iter_position_targets(project, scope, run_id, *, cutoff="2026-01-01", accoun
 
 def replay_t7_publication(predictions, sample_meta, tape, *, project, scope, run_id,
                           account_id, variant, initial_cash, scenario, expected_sha256=None,
-                          cutoff="2026-01-01", execution_model=VOLUME_CAPPED, execution=None):
+                          cutoff="2026-01-01", execution_model=VOLUME_CAPPED, execution=None, t4_runtime=None):
     """Replay exactly one frozen T7 account/variant on its matching decision panel."""
     selected = iter_position_targets(project, scope, run_id, account_id=account_id, variant=variant,
                                      cutoff=cutoff, expected_sha256=expected_sha256)
     return replay_scores(predictions, sample_meta, tape, initial_cash=initial_cash, scenario=scenario,
                          position_targets=selected, account_id=account_id, target_variant=variant,
-                         execution_model=execution_model, execution=execution)
+                         execution_model=execution_model, execution=execution, cutoff=cutoff, t4_runtime=t4_runtime)
 
 
 def _position_panel(targets, decisions, account_id, variant):
@@ -130,13 +140,22 @@ def _position_panel(targets, decisions, account_id, variant):
 
 def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, passive=None,
                   sector_neutral=False, position_targets=None, account_id=None, target_variant=None,
-                  fee_bps_override=None, execution_model=VOLUME_CAPPED, execution=None):
+                  fee_bps_override=None, execution_model=VOLUME_CAPPED, execution=None, cutoff=None, t4_runtime=None):
     """Equal USD sleeves among eligible positive scores; uncovered/negative securities target zero.
 
     Complete decision panels and the most recent known marks determine target shares. Subsequent
     opens price executions. Price-only replay assumes the submitted quantity is available at
     the quote, subject to the same order and ledger rules. Settlements follow supplied clocks.
     """
+    from . import data
+    cutoff = min(data.HARD_STOP, data._day(cutoff) if cutoff is not None else data.HARD_STOP)
+    if execution:
+        cutoff = min(cutoff, data._day(execution["cutoff"]))
+        execution = dict(execution, cutoff=cutoff)
+    if t4_runtime is not None:
+        from . import t4_routing
+        if not execution or execution["timing"] != t4_routing.GROUPED:
+            raise ValueError("T4 runtime requires grouped minute execution")
     if execution and (position_targets is None or execution_model != VOLUME_CAPPED):
         raise ValueError("Minute execution requires an approved T7 plan and volume evidence")
     if execution_model not in EXECUTION_MODELS:
@@ -150,7 +169,14 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
         raise ValueError("T7 position targets already define the entire allocation")
     if passive not in (None, "SPY", "QQQ"):
         raise ValueError("unknown passive benchmark")
-    costs = COST_SCENARIOS[scenario]
+    from . import t7_position
+    costs = (t7_position.POSITION_COSTS if position_targets is not None else COST_SCENARIOS)[scenario]
+    theory = None
+    if target_variant in t7_position.THEORY_VARIANTS:
+        if execution is not None:
+            raise ValueError("A scheduled T7 account cannot switch to minute execution")
+        from . import t7_theory
+        theory = t7_theory.History()
     if fee_bps_override is not None:
         costs = {**costs, "fee_bps": str(number(fee_bps_override))}
     ledger = Account(positive(initial_cash))
@@ -169,7 +195,7 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
         if row["fold"] == 0 or not row.get("model_ready", True):
             continue
         decision, earliest, end = (_utc(row[k]) for k in ("decision_at", "available_at", "end_at"))
-        if not decision < earliest <= end or end >= datetime(2026, 1, 1, tzinfo=timezone.utc):
+        if not decision < earliest <= end or end.date().isoformat() >= cutoff:
             raise ValueError("invalid development account clock")
         asset = row["asset"]
         meta = sample_meta[key]
@@ -197,7 +223,9 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
     times.update(row["earliest"] for rows in decisions.values() for row in rows)
     times.update((start, stop))
     seen_bars = set()
+    unverified_opening_volume = False
     prior_marks, publications, split_history = {}, [], defaultdict(list)
+    exit_only = set()
     for bar in tape:
         at = _utc(bar["at"])
         if at <= stop and bar.get("price") is not None and bar["currency"] == "USD" and bar["price_basis"] == "as_traded":
@@ -206,8 +234,10 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
             known = _utc(bar["known_at"])
             if known < at:
                 raise ValueError("quote publication precedes its observation")
-            if known <= stop:
+            if known <= stop and (not theory or bar["kind"] == "close"):
                 publications.append((known, at, bar["asset"], positive(bar["price"])))
+                if theory and bar.get("carry_only"):
+                    exit_only.add((bar["asset"], at))
             ratio = positive(bar.get("split_ratio") or 1)
             if bar["kind"] == "open" and ratio != ONE:
                 split_history[bar["asset"]].append((at, ratio))
@@ -230,6 +260,8 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
         times.add(at)
         if kind != "open":
             continue
+        if theory and not price_only and bar.get("volume_admission") is False:
+            unverified_opening_volume = True
         settle = bar.get("settle_at")
         if settle:
             when = _utc(settle)
@@ -287,6 +319,7 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
     stamped_events = []
     passive_started = False
     execution_confirmed_at = start
+    unconfirmed_orders = set()
     scheduled = defaultdict(list)
     intended_orders = fills = 0
     slip_rate, fee_rate = (number(costs[k]) / BPS for k in ("slippage_bps", "fee_bps"))
@@ -299,6 +332,8 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
     def record(event):
         if event is not None:
             stamped_events.append(dict(event, at=at.isoformat()))
+            if theory and event["type"] == "fill":
+                theory.fill(ledger, event, at)
 
     def apply(kind, **fields):
         event = dict(id=next_id(kind), type=kind, **fields)
@@ -336,7 +371,7 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
     if execution:
         from . import m4_intraday
         windows = m4_intraday.Windows(execution, sample_meta, ledger, costs, scenario, stop, note,
-                                       apply, record, next_id, due)
+                                       apply, record, next_id, due, t4_runtime=t4_runtime)
     for at in (windows.timeline(times) if windows else sorted(times)):
         annotated.clear()
         release()
@@ -348,6 +383,8 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
                     apply("split", asset=asset, ratio=str(ratio))
                     if windows:
                         windows.inventory.split(asset, ratio)
+                    if theory:
+                        theory.inventory.split(asset, ratio)
                 if asset in marks:
                     marks[asset] /= ratio
                 intent = active.get(asset)
@@ -384,6 +421,8 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
         # The historical ledger records fills at the economic window. A strategy may use their effect
         # on positions and cash only when that window's execution evidence is available.
         decision_due = at in decisions and (not passive or not passive_started)
+        if theory and at in decisions:
+            theory.session += 1
         if decision_due and at < execution_confirmed_at:
             if not windows:
                 if position_panel is not None:
@@ -424,17 +463,21 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
                 from . import t7_plan
 
                 references = {}
+                if theory:
+                    theory.carry_only = {a for a,(ts,_) in published.items() if (a,ts) in exit_only}
                 for row in rows:
                     asset = row["asset"]
                     price = known_price(asset, at)
-                    if price is not None:
+                    if price is not None and (not theory or published[asset][0].date() == at.date()):
                         references[asset] = {"price": str(price), "available_at": published_at[asset].isoformat()}
                 plan = t7_plan.make_plan(position_panel[at], ledger, account_id=account_id,
                                          decision_at=at.isoformat(), account_available_at=at.isoformat(),
                                          references=references, fee_bps=costs["fee_bps"],
                                          slippage_bps=costs["slippage_bps"],
                                          precision=execution["rules"]["precision"] if windows else "0.000001",
-                                         review=windows.review(rows, at, active) if windows else None)
+                                         review=(windows.review(rows, at, active) if windows else
+                                                 theory.review(position_panel[at], at, costs["slippage_bps"])
+                                                 if theory else None))
                 plans.append(plan)
                 for row in rows:
                     asset = row["asset"]
@@ -506,6 +549,8 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
         for intent in scheduled.pop(at, []):
             if active.get(intent["asset"]) is intent and not intent["closed"] and intent["asset"] not in opened:
                 note(intent, "missing_scheduled_open")
+                if theory:
+                    intent["closed"] = True
         if windows:
             windows.execute(at, active)
             if windows.confirmed:
@@ -513,13 +558,19 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
         executions = []
         for asset, bar in (() if windows else sorted(opened.items())):
             intent = active.get(asset)
-            if not intent or intent["closed"] or at < intent["earliest"]:
+            # The once-per-decision scheduled proxy never renews a cancelled remainder.
+            if (not intent or intent["closed"] or at < intent["earliest"]
+                    or (theory and at != intent["earliest"])):
                 continue
             if at < execution_confirmed_at:
                 note(intent, "unconfirmed_execution_state", confirmed_at=execution_confirmed_at.isoformat())
                 continue
             intent["seen_open"] = True
             if intent.get("plan_id"):
+                if bar.get("carry_only") and intent["leg"]["side"] == "buy":
+                    note(intent, "carry_only_cannot_enter")
+                    intent["closed"] = True
+                    continue
                 executions.append((intent["leg"]["side"] == "buy", asset, intent, bar))
                 continue
             delta = intent["quantity"] - ledger.positions.get(asset, ZERO)
@@ -559,11 +610,15 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
             submitted.append((is_buy, asset, intent, bar, reference, order, quantity_before))
         for is_buy, asset, intent, bar, reference, order, quantity_before in submitted:
             # A separately timed execution report can establish earlier availability than the daily tape.
-            report_at = _utc(bar.get("fill_report_at") or bar["known_at"])
-            if report_at < at:
-                raise ValueError("execution report precedes its opening window")
+            report_at = _execution_report(bar.get("fill_report_at") or bar["known_at"], at, cutoff)
             execution_confirmed_at = max(execution_confirmed_at, report_at)
             oid = order["id"]
+            if report_at > stop:
+                # Stop scheduling, preserving the live order and its cash/stock reservation.
+                unconfirmed_orders.add(oid)
+                intent["closed"] = True
+                note(intent, "unconfirmed_execution_state", order_id=oid, confirmed_at=report_at.isoformat())
+                continue
             volume = None if price_only else bar.get("volume")
             volume_missing = volume is None and not price_only
             fill = None
@@ -611,6 +666,8 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
             if price_blocked:
                 status = "outside_planned_limit"
             note(intent, "missing_execution_volume" if volume_missing else status, **link)
+            if theory:
+                intent["closed"] = True
         release()
         if at not in times and not annotated:
             continue
@@ -638,7 +695,8 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
             note(intent, "terminal_unfilled" if intent.get("seen_open") else "no_execution_quote")
             trace[-1]["nav_after_tax"] = float(nav)
     if windows:
-        if any(order.open_quantity for order in ledger.orders.values()):
+        unconfirmed_orders.update(windows.unconfirmed_orders)
+        if any(order.open_quantity and oid not in unconfirmed_orders for oid, order in ledger.orders.items()):
             raise ValueError("Unclosed intraday order at end of replay")
         turnover, capacity_gap, fills, missing_volume = windows.turnover, windows.gap, windows.fills, windows.missing
         intended_orders += windows.protective_orders
@@ -655,6 +713,8 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
         issues.append("missing_decision_reference")
     if reasons["missing_scheduled_open"] or reasons["no_execution_quote"]:
         issues.append("missing_execution_quote")
+    if unverified_opening_volume:
+        issues.append("unverified_opening_volume")
     if missing_volume:
         issues.append("missing_execution_volume")
     if passive and not fills:
@@ -670,7 +730,7 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
     extra = {}
     if windows:
         legs = [leg for plan in plans for leg in plan["legs"].values()]
-        extra = dict(timing=execution["timing"], timing_methods=dict(windows.methods),
+        extra = dict(timing=execution["timing"], timing_methods=dict(windows.methods), t4_usage=windows.usage(),
                      batch_outcomes=dict(windows.outcomes), timing_reasons=dict(windows.routing),
                      routes=[dict(side=k[0], quantity=k[1], group=k[2] or None, method=k[3],
                                   reason=k[4], count=n) for k,n in sorted(windows.routes.items())],
@@ -682,6 +742,7 @@ def replay_scores(predictions, sample_meta, tape, *, initial_cash, scenario, pas
             extra["t6_protection"] = windows.overnight.summary()
     return dict(metrics=dict(**_values(snap), **extra, initial_cash=float(initial_cash),
                              evaluation_status=evaluation_status, evaluation_issues=issues,
+                             unconfirmed_orders=sorted(unconfirmed_orders),
                              intended_orders=intended_orders, trade_fill_count=fills,
                              max_drawdown=float(drawdown), turnover_notional=float(turnover),
                              turnover_ratio=float(turnover) / mean_nav if mean_nav > 0 else None,

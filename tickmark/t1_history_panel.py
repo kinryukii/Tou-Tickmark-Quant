@@ -85,7 +85,7 @@ def rules_for(project, snapshot_id, cutoff):
     _stop(cutoff)
     folder = _folder(project, snapshot_id)
     rule_digest = storage.read(safe_child(folder, "manifest.json"))["identity"]["rules_sha256"]
-    for rules in (t1_history.RULES, t1_history.FULL_RULES):
+    for rules in (t1_history.RULES, t1_history.PREVIOUS_FULL_RULES, t1_history.FULL_RULES):
         if storage.digest(rules) == rule_digest:
             _manifest(project, snapshot_id, cutoff, rule_digest)
             return rules

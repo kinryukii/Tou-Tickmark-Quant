@@ -198,7 +198,7 @@ def registrations(template, *, include_pooled=False):
     result = [pair(OFF, Q05), pair(EARLY, Q05)]
     if include_pooled:
         result.append(pair(Q05, POOLED))
-    return result
+    return t8_portfolio.bind_family(result)
 
 
 def execute(project, args):

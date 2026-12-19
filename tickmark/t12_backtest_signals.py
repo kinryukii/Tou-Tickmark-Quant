@@ -36,6 +36,77 @@ def _day(row):
     return day
 
 
+def session_files(project):
+    """Bind the shared trading sessions, including the tail after the last T3 decision."""
+    from . import t1_history
+    return {p.relative_to(project.data).as_posix(): storage.file_hash(p)
+            for p in t1_history._cal_files(project.data, END)}
+
+
+def horizon_grid(calendar, official):
+    """The same T3 close+5 convention as t2_tech_inputs, including half-days."""
+    from datetime import timedelta
+    from . import t2_etf_legacy
+    if not official or not calendar:
+        raise ValueError("Missing shared trading calendar")
+    sessions = {d: clocks[2] for d, clocks in official.items()}
+    first = min(official)
+    for d, at in calendar.items():
+        if d >= first and sessions.get(d) != at:
+            raise ValueError("T3 decision differs from the official session")
+        sessions[d] = at
+    days = sorted(sessions)
+    clocks = [sessions[d] for d in days]
+    opened, closed = t2_etf_legacy._session_clocks(days, clocks, official)
+    for i, d in enumerate(days):
+        if d < first:
+            closed[i] = (data.timestamp(clocks[i]) - timedelta(minutes=5)).isoformat()
+    result = {}
+    for i, d in enumerate(days):
+        if d not in calendar:
+            continue
+        if i + 5 >= len(days) or not clocks[i] < opened[i+1] < closed[i+5] < END:
+            raise ValueError("Missing five-session execution horizon")
+        result[d] = (days[i-1] if i else None, opened[i+1], closed[i+5])
+    return result
+
+
+def session_windows(project, spec, calendar):
+    from . import t1_history
+    files = session_files(project)
+    if storage.digest(files) != spec["grid"]["sessions_hash"]:
+        raise ValueError("Changed shared session calendar")
+    paths = [safe_child(project.data, name) for name in files]
+    return horizon_grid(calendar, t1_history._calendar(paths, END))
+
+
+def validate_clocks(row, at, window):
+    """A missing forecast is admissible. A different execution interval is not."""
+    previous, opening, close = window
+    day = at[:10]
+    if row["as_of"] != at or not at < opening < close < END:
+        raise ValueError("Invalid shared execution clock")
+    a, b = row["T1"], row["T2"]
+    for state in (a["environment"], b["industry"]):
+        if state is None:
+            continue
+        age = state["age_sessions"]
+        clocks = state["states"].values() if "states" in state else (state,)
+        if (type(age) is not int or age not in (0, 1) or not state["session"]
+                or state["session"] != (previous if age else day)
+                or any(_clock(x["decision_at"])[:10] != state["session"]
+                       or _clock(x["decision_at"]) > at for x in clocks)):
+            raise ValueError("Late or stale state")
+    panel = b["technology"]
+    if panel is not None and _clock(panel["fold_start"]) > _clock(panel["decision_at"]):
+        raise ValueError("Invalid T2 forecast origin")
+    for forecast in (*a["forecasts"].values(), *([panel] if panel is not None else [])):
+        stamp = _clock(forecast["decision_at"])
+        if (stamp[:10] != day or stamp > at or _clock(forecast["execution_start"]) != opening
+                or _clock(forecast["end_at"]) != close):
+            raise ValueError("Forecast differs from the shared five-session window")
+
+
 def grid(spec, calendar):
     span = spec["grid"]
     days = sorted(calendar)
@@ -351,8 +422,11 @@ def prepare(project, key, spec, calendar, meter):
                      planned_fit=spec["T2"]["fit"]["run"]) as trial:
         def build(tmp):
             n = Counter()
+            windows = session_windows(project, spec, calendar)
+            days, first = grid(spec, calendar)
             with t2_etf._compressed(tmp, PAYLOAD) as stream:
-                for row in decisions(project, spec, calendar):
+                for d, row in zip(days[first:], decisions(project, spec, calendar), strict=True):
+                    validate_clocks(row, calendar[d], windows[d])
                     n.update(counts(row, spec))
                     t2_etf._write_line(stream, row)
             if (n.pop("days", 0) != spec["grid"]["oof_sessions"] or not n["joint_available"]
@@ -385,30 +459,18 @@ def read(project, key, spec, calendar):
     dates = days[first:]
     n = Counter()
     path = safe_child(preset.folder(project, "results", key), PAYLOAD)
+    windows = session_windows(project, spec, calendar)
     stored = t2_etf_state._rows(path)
-    for i, (d, row, matrix) in enumerate(zip(dates, stored, matrices(project, spec, dates, calendar), strict=True), first):
+    for d, row, matrix in zip(dates, stored, matrices(project, spec, dates, calendar), strict=True):
         at = calendar[d]
         a, b = row["T1"], row["T2"]
         if row["as_of"] != at or b["dcc_digest"] != (storage.digest(matrix) if matrix else None):
             raise ValueError("Misaligned T1/T2 release")
+        validate_clocks(row, at, windows[d])
         for v in a["forecasts"].values():
-            if (_clock(v["decision_at"])[:10] != d
-                    or not v["decision_at"] <= at < v["execution_start"] <= v["end_at"] < END):
-                raise ValueError("Forecast timing error")
             v["cash_relative_5d"] = v["own_return_5d"]
-        for state in (a["environment"], b["industry"]):
-            if state:
-                age = state["age_sessions"]
-                clocks = state["states"].values() if "states" in state else (state,)
-                if (age not in (0, 1) or age > i or state["session"] != days[i - age]
-                        or any(_clock(x["decision_at"])[:10] != state["session"]
-                               or _clock(x["decision_at"]) > at for x in clocks)):
-                    raise ValueError("Late or stale state")
         panel = b["technology"]
         if panel:
-            if (panel["decision_at"][:10] != d or
-                    not panel["fold_start"] <= panel["decision_at"] <= at < panel["execution_start"] <= panel["end_at"] < END):
-                raise ValueError("Invalid T2 forecast clock")
             models = [panel[spec["policy"]["T2"][k]] for k in ("primary", "control")]
             for kind in ("funds", "themes"):
                 p, q = (m[kind] for m in models)

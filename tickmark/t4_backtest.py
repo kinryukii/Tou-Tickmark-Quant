@@ -123,7 +123,7 @@ def registrations(template, *, rules=None, holding=None):
     for name in (route.IMMEDIATE,route.WAIT,route.LAST):
         spec = dict(settings,branches=[branch("baseline",name),branch("complete",route.GROUPED)])
         out.append(dict(spec,study_id="t4_"+storage.digest(spec)))
-    return out
+    return t8_portfolio.bind_family(out)
 
 
 def execute(project, args):

@@ -13,6 +13,26 @@ class PositionTests(unittest.TestCase):
     scores = {"A": 3, "B": 1, "C": 0, "D": None, "E": 3}
     sectors = {"A": "Tech", "B": "Tech", "C": "Utilities", "D": "Utilities", "E": "Tech"}
 
+    def test_nomination_groups_keep_empty_sectors_and_signed_scores(self):
+        row = dict(scores={"A": None, "C": 0, "B": -1, "D": 1},
+                   sectors={"A": "X", "B": "Y", "C": "Y", "D": "Y"})
+        self.assertEqual(position._nomination_groups(row),
+                         {"X": [], "Y": [["B", False], ["C", False], ["D", True]]})
+
+    def test_technology_assignments_and_clock(self):
+        theme = "semiconductors"
+        row = dict(as_of=self.day, available_at=self.day, technology_available_at=self.day,
+                   technology_source="synthetic", technology_groups={"A": theme},
+                   sectors={"A": "XLK", "B": "XLC", "C": "XLK"}, scores={"A": .1, "B": .2, "C": None})
+        self.assertEqual(position.technology_assignments(row, [theme]), {"A": theme})
+        for change in (dict(technology_groups={}), dict(technology_groups={"A": [theme]}),
+                       dict(technology_groups={"B": theme, "A": theme}), dict(technology_source=""),
+                       dict(technology_groups={"A": "other"}), dict(technology_available_at="2025-02-04T21:06:00Z")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                position.technology_assignments(dict(row, **change), [theme])
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            position._unique_values([("A", theme), ("A", theme)])
+
     def test_rules_keep_the_candidates_and_sector_budgets(self):
         equal, tilt = [position.make_target("account", self.day, self.scores, method=method,
                       equity_budget=0.8, sectors=self.sectors) for method in position.METHODS]
@@ -92,7 +112,10 @@ class PositionTests(unittest.TestCase):
             self.assertEqual(result["dynamic_budget_policy"], {"rule": position.PROVIDED_BUDGET})
             for target in storage.read_lines(result["path"]):
                 self.assertEqual((target["scope"], target["available_at"]), ("engineering", target["as_of"]))
+                if target["variant"].startswith("fixed_"):
+                    self.assertEqual(target["nomination_groups"], {"X": [["A", True], ["B", True]], "Y": [["C", True]]})
                 if target["variant"].startswith("dynamic_"):
+                    self.assertNotIn("nomination_groups", target)
                     self.assertEqual(target["budget_rule"], position.PROVIDED_BUDGET)
                     self.assertAlmostEqual(target["requested_equity_budget"], 0.35)
                     self.assertAlmostEqual(target["equity_weight"], 0.35)

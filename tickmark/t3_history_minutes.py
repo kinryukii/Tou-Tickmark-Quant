@@ -8,7 +8,9 @@ import time
 from . import data, labels, storage, t1_history_minutes as history
 from .layout import safe_child
 
-SOURCES = ("finnhub_archive", "syncster", "tiingo_consolidated", "tiingo_iex", "yahoo")
+NATIVE_SOURCES = ("finnhub_archive", "syncster", "tiingo_consolidated", "tiingo_iex", "yahoo")
+# Feed ordinals are persisted in T3 review projections. Never renumber the native feeds.
+SOURCES = tuple(dict.fromkeys(NATIVE_SOURCES + history.SUPPLEMENT_SOURCES))
 SECTORS = set("XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY VAW VOX VDE VFH VIS VGT VDC VNQ VPU VHT VCR".split())
 FEATURES = ("path_since_observed_open", "last_completed_minute_same_clock_relative_volume",
             "peer_relative_path")
@@ -17,9 +19,17 @@ RULE = {"features":FEATURES, "bar_clock":"UTC interval start; completed bar avai
         "origin":"positive-volume minute open at review divided by same-source first RTH minute open",
         "path":"last observed positive-volume close available by review, relative to the same feed RTH open",
         "volume":"actual immediately preceding minute shares versus previous session's same clock and same source",
-        "sources":SOURCES,"population":"archived asset and benchmark date ranges; omitted ranges counted",
+        "sources":SOURCES,"supplement_sources":history.SUPPLEMENT_SOURCES,
+        "source_aliases":dict(history.SOURCE_ALIAS),
+        "supplements":"receipt-bound historical proxy only, one file per session window, native file first on feed ties",
+        "population":"archived asset and benchmark date ranges; omitted ranges counted",
         "quality":"invalid rows and ambiguous minute timestamps are absent; later anomalies never remove earlier inputs",
         "price_basis":"intraday ratios use one source/session per name; stock and peer may use different sources"}
+
+
+def source_labels(supplement):
+    allowed = history.SUPPLEMENT_SOURCES if supplement else NATIVE_SOURCES
+    return [*allowed, *(name for name, feed in history.SOURCE_ALIAS.items() if feed in allowed)]
 
 
 def inventory(root, cutoff):
@@ -30,7 +40,7 @@ def inventory(root, cutoff):
         raise ValueError("Historical minute input crosses the development cutoff")
     addon = safe_child(root,"T3","sector-etf-minutes","美股分钟线")
     extra = []
-    for source in SOURCES:
+    for source in NATIVE_SOURCES:
         for year in range(2019,int(cutoff[:4])+1):
             if f"{year}-01-01" >= cutoff:
                 continue
@@ -78,12 +88,22 @@ def inventory(root, cutoff):
         rec=bounded(path,history._asset_hint(path,root),None)
         if rec and first<=rec[3] and rec[2]<=last:
             output.append(rec)
-    return sorted(output,key=lambda r:str(r[0]))
+    supplements, _ = history.supplements(root, cutoff)
+    for path, checksum in supplements.items():
+        # Directory years are not authoritative for some earlier full-session deliveries.
+        rec = bounded(path, None, checksum)
+        if rec and first <= rec[3] and rec[2] <= last:
+            output.append(rec)
+    return sorted(output, key=lambda r: (history.is_supplement(r[0]), str(r[0])))
 
 
 def version(root,paths):
-    return storage.digest([(p.relative_to(root).as_posix(),a,lo,hi,key,sha,size,modified)
-                           for p,a,lo,hi,key,sha,size,modified in paths])
+    files = [(p.relative_to(root).as_posix(),a,lo,hi,key,sha,size,modified)
+             for p,a,lo,hi,key,sha,size,modified in paths]
+    receipts = {safe_child(p.parent.parent, "补数验收.json") for p, *_ in paths if history.is_supplement(p)}
+    if not receipts:
+        return storage.digest(files)
+    return storage.digest({"files": files, "supplements": history.supplement_identity(root, receipts)})
 
 
 class _Day:
@@ -140,7 +160,7 @@ class _Day:
 
 
 def _scan_file(stream, key, hint, windows, selected, group_bounds, block_size, db, fileid, counts,
-               *, match_traded_identity=False):
+               *, match_traded_identity=False, supplement=False):
     """Fold each admitted batch into review summaries without retaining a raw price partition."""
     import numpy as np
     import pyarrow as pa
@@ -159,10 +179,10 @@ def _scan_file(stream, key, hint, windows, selected, group_bounds, block_size, d
         fragment = fragment.subset(row_group_ids=row_groups)
     dates = pa.array(selected_days).cast(fragment.physical_schema.field("session").type)
     predicate = ds.field("session").isin(dates) & ds.field(key).is_valid() & ds.field("ts").is_valid()
-    predicate &= ds.field("source").isin([*SOURCES, *history.SOURCE_ALIAS])
+    predicate &= ds.field("source").isin(source_labels(supplement))
     if hint:
         predicate &= ds.field(key) == hint
-    if match_traded_identity:
+    if match_traded_identity or (supplement and key == "holding_cusip"):
         predicate &= ds.field(key) == ds.field("traded_cusip")
     columns = [key, "session", "source", "ts", "open", "close", "volume"]
     batches = fragment.to_batches(columns=columns, filter=predicate, batch_size=block_size,
@@ -279,8 +299,12 @@ def project(root,db,paths,loaded,indices,block_size,checkpoint=None, *, expanded
                 raise ValueError("Historical minute input bounds changed after registration")
             if expected and sha != expected:
                 raise ValueError("Historical minute receipt checksum mismatch")
+            supplement = history.is_supplement(p)
+            if supplement and not expected:
+                raise ValueError("Historical minute supplement requires a supplier receipt")
             _scan_file(stream, key, hint, windows, span, groups, block_size, db, fileid, counts,
-                       match_traded_identity=expanded and p.relative_to(root).parts[0] == "历史扩展")
+                       match_traded_identity=expanded and p.relative_to(root).parts[0] == "历史扩展",
+                       supplement=supplement)
         if p.stat().st_size != size or p.stat().st_mtime_ns != modified:
             raise ValueError("Historical minute partition changed during projection")
         digest.update(storage.encode([p.relative_to(root).as_posix(),sha])+b"\n")

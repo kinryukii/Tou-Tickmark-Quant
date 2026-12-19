@@ -138,7 +138,13 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(len(trades(example([session()], options={"equity_limit":0}))),0)
 
     def test_inventory_advice_costs_shadow_and_emergency(self):
-        holding = dict(id="review-1", held=10, available_at=stamp(390),
+        book, inv = account.Account(200), t7_review.Inventory()
+        for event in example([session()])["journal"]:
+            book.apply(event)
+            if event["type"] == "fill":
+                inv.fill(book, event, t4.instant(event["at"]))
+        snapshot = t7_review.holding_snapshot("fixture", "A", book, inv.cycles["A"])
+        holding = dict(id="review-1", held=10, available_at=stamp(390), snapshot_id=snapshot,
                        values=[dict(remaining=q,net_value_usd=v) for q,v in [(0,0),(4,4),(10,3)]])
         review = dict(available_at=stamp(390), holding=holding)
         r = example([session(),session(day=1),session(day=2)], reviews={1:review,2:review},
@@ -271,10 +277,18 @@ class ComponentTests(unittest.TestCase):
     def test_v1_conflict_and_pending_sell(self):
         inv = t7_review.Inventory()
         inv.cycles["A"] = dict(first_fill=stamp(-40), acquired=account.number(100),deadline=stamp(90))
-        holding = dict(id="x",held=70,available_at=stamp(-1),
+        book = account.Account(2000)
+        for target in (100,70,50):
+            name = str(target)
+            book.order_for_target(name,"A",target,10)
+            if target != 50:
+                book.simulate_fill("fill-"+name,name,10,2000,2025,slippage_bps=0,fee_bps=0)
+        snapshot = t7_review.holding_snapshot("fixture", "A", book, inv.cycles["A"])
+        holding = dict(id="x",held=70,available_at=stamp(-1),snapshot_id=snapshot,
                        values=[dict(remaining=q,net_value_usd=v) for q,v in ((0,1),(50,3),(70,2))])
         info = dict(available_at=stamp(-1),holding=holding)
         review = t7_review.Review(inv, DAY, {"rebalance":False}, t7_review.VALUE, {"A":info})
+        review.bind_account("fixture", book)
         goal, record = review.proposal("A", 0, account.number(70), account.number(50), account.ONE)
         self.assertEqual(goal,50)
         self.assertEqual(float(record["holding_review"]["actual_cumulative_exit"]),.3)

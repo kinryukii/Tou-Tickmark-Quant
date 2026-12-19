@@ -42,6 +42,14 @@ class FrozenPanelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"mismatch"):
             panel.state_for(self.project,ident,"2024-03-06",self.rules)
 
+    def test_known_historical_snapshots_remain_distinct_and_readable(self):
+        snapshots = set()
+        for rules in (t1_history.RULES, t1_history.PREVIOUS_FULL_RULES, t1_history.FULL_RULES):
+            identity, _ = panel.freeze(self.project, [self.row], self.state, {}, rules)
+            self.assertEqual(panel.rules_for(self.project, identity, self.state["cutoff"]), rules)
+            snapshots.add(identity)
+        self.assertEqual(len(snapshots), 3)
+
     def test_integrity_and_boundaries(self):
         for change in ({"label_available_at":"2025-01-01T00:00:00Z"},
                        {"features_available_at":"2024-03-01T21:06:00Z"},

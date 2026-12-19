@@ -5,6 +5,7 @@ from heapq import heappop, heappush
 
 from . import account, data, t4_routing as t4, t7_review
 from .t4_routing import MINUTE, instant
+from .replay import _execution_report
 from .account import ZERO, ONE, BPS, number, positive
 
 MEMBERS = ("m4_intraday", "t4_backtest", "t4_routing", "t4_v3_component", "t4_core_predict", "t4_tech_clock", "t4_intraday_data", "t7_review")
@@ -48,6 +49,9 @@ class Windows:
         self.turnover, self.gap, self.fills, self.missing = ZERO, ZERO, 0, 0
         self.methods, self.outcomes, self.routing = Counter(), Counter(), Counter()
         self.routes = Counter()
+        self.unconfirmed_orders = set()
+        self.t4_counts = Counter()
+        self.t4_fallbacks = Counter()
         self.confirmed = self.current = None
 
     def add(self, when, job=None):
@@ -281,10 +285,32 @@ class Windows:
             return
         self.launch(job, at, qty, decision)
 
+    def usage(self):
+        """Count model decisions even if the order is subsequently withdrawn or constrained."""
+        return dict(inferences=self.t4_counts["inferences"], inferred_batches=self.t4_counts["inferred_batches"],
+                    waited_to_deadline=self.t4_counts["waited_to_deadline"], fallbacks=dict(self.t4_fallbacks),
+                    starts=self.t4_counts["starts"], grouped_batches=self.t4_counts["grouped_batches"])
+
     def check(self, job, at):
         plan, intent = job["schedule"], job["intent"]
         if at == plan["next_at"]:
+            previous = plan.get("inferences", 0)
             decision = t4.consider(plan, at, intent["leg"]["side"], job["qty"], job["day"], runtime=self.t4_runtime)
+            if plan["mode"] == t4.GROUPED:
+                if not job.get("checked"):
+                    self.t4_counts["grouped_batches"] += 1
+                    job["checked"] = True
+                if plan.get("inferences", 0) > previous:
+                    self.t4_counts["inferences"] += 1
+                    self.t4_counts["inferred_batches"] += int(not previous)
+                if decision is not None:
+                    reason = decision["timing_reason"]
+                    if reason == "start_advantage":
+                        self.t4_counts["starts"] += 1
+                    elif reason == "deadline":
+                        self.t4_counts["waited_to_deadline"] += int(previous > 0)
+                    else:
+                        self.t4_fallbacks[reason] += 1
             if decision is not None:
                 self.launch(job, at, job["qty"], decision)
                 return
@@ -366,11 +392,16 @@ class Windows:
             self.close(job)
             self.note(intent, "missing_minute_proof", **link)
             return
-        confirmed = instant(bar["fill_report_at"])
-        if confirmed < at + MINUTE:
-            raise ValueError("Minute execution evidence precedes the completed window")
+        confirmed = _execution_report(bar["fill_report_at"], at + MINUTE, self.options["cutoff"])
         self.confirmed = max(confirmed, self.confirmed or confirmed)
         self.reports[order.asset] = max(confirmed, self.reports.get(order.asset, confirmed))
+        if confirmed > self.stop:
+            # No fill or cancellation was observable at the horizon. Preserve the reservation.
+            self.unconfirmed_orders.add(oid)
+            job["done"] = True
+            intent["closed"] = all(x["done"] for x in intent["batches"])
+            self.note(intent, "unconfirmed_execution_state", confirmed_at=confirmed.isoformat(), **link)
+            return
         price = positive(bar["price"])
         fill = self.ledger.simulate_fill(self.next_id("fill"), oid, price, bar["volume"], at.year,
                     participation=self.participation, window_id=at.isoformat(), precision=leg["precision"], **self.costs)

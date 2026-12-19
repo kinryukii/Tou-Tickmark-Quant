@@ -32,7 +32,53 @@ def markets():
                        market=dict.fromkeys(signal.MARKET, 1.0))
 
 
+def sessions(days):
+    return {d: tuple(d + f"T{t}:00+00:00" for t in ("14:30", "21:00", "21:05")) for d in days}
+
+
 class AsOf(unittest.TestCase):
+    def test_joint_clock_skips_holiday_and_honors_short_close(self):
+        days = ("2025-11-21", "2025-11-24", "2025-11-25", "2025-11-26",
+                "2025-11-28", "2025-12-01", "2025-12-02")
+        official = sessions(days)
+        official[days[4]] = (official[days[4]][0], days[4]+"T18:00:00+00:00", days[4]+"T18:05:00+00:00")
+        # End on a Friday half-day, skipping the closed Thursday.
+        before = "2025-11-20"
+        official.update(sessions([before]))
+        at = official[before][2]
+        window = signal.horizon_grid({before: at}, official)[before]
+        self.assertEqual(window, (None, official[days[0]][0], official[days[4]][1]))
+        f = dict(decision_at=at, execution_start=window[1], end_at=window[2])
+        row = dict(as_of=at, T1=dict(environment=None, forecasts={"SPY": f}),
+                   T2=dict(technology=dict(f, fold_start=at), industry=None))
+        signal.validate_clocks(row, at, window)
+        for obj in (row["T1"]["forecasts"]["SPY"], row["T2"]["technology"]):
+            for k, wrong in (("decision_at", "2025-11-19T21:05:00+00:00"),
+                             ("execution_start", official[days[1]][0]),
+                             ("end_at", days[4]+"T21:00:00+00:00")):
+                saved = obj[k]
+                obj[k] = wrong
+                with self.assertRaises(ValueError):
+                    signal.validate_clocks(row, at, window)
+                obj[k] = saved
+        for obj in (row["T1"]["forecasts"]["SPY"], row["T2"]["technology"]):
+            obj["end_at"] = official[days[5]][1]
+        with self.assertRaises(ValueError):
+            signal.validate_clocks(row, at, window)
+
+    def test_preceding_session_evidence(self):
+        prev = "2017-12-29"
+        window = (prev, "2018-01-03T14:30:00+00:00", "2018-01-09T21:00:00+00:00")
+        industry = dict(decision_at=prev+"T21:05:00+00:00", session=prev, age_sessions=1)
+        row = dict(as_of=CAL[DAYS[0]], T1=dict(environment=None, forecasts={}),
+                   T2=dict(technology=None, industry=industry))
+        signal.validate_clocks(row, row["as_of"], window)
+        for changes in (dict(age_sessions=0), dict(age_sessions=True),
+                        dict(session="2017-12-28", decision_at="2017-12-28T21:05:00+00:00")):
+            row["T2"]["industry"] = dict(industry, **changes)
+            with self.assertRaises(ValueError):
+                signal.validate_clocks(row, row["as_of"], window)
+
     def test_alias_and_settings_do_not_change_fit_specs(self):
         for target in ("T1", "T2"):
             self.assertEqual(registry.component(target)["backtest_preset"]["policy"], POLICY)
@@ -106,7 +152,15 @@ class Delivery(unittest.TestCase):
                                       ("source", "data", "training", "results", "analysis", "sealed")))
         from types import SimpleNamespace
         from tickmark import t3_backtest as t3
-        span = dict(first_clock=AT, last_clock=CAL[DAYS[-1]], oof_sessions=2, calendar_hash=storage.digest(CAL))
+        days = (*DAYS, "2018-01-05", "2018-01-08", "2018-01-09", "2018-01-10", "2018-01-11")
+        self.sessions = sessions(days)
+        folder = self.project.data / "training-input" / "calendar"
+        folder.mkdir(parents=True)
+        self.calendar_file = folder / "2018-01-02_2018-01-11_2018-01-11.csv"
+        self.calendar_file.write_text("session,open_at,close_at,decision_at\n" + "".join(
+            ",".join((d, *times))+"\n" for d, times in self.sessions.items()), encoding="utf-8")
+        span = dict(first_clock=AT, last_clock=CAL[DAYS[-1]], oof_sessions=2, calendar_hash=storage.digest(CAL),
+                    sessions_hash=storage.digest(signal.session_files(self.project)))
         t3_spec = t3.recipe(SimpleNamespace(summary=span))
         self.t3_key = storage.digest(t3_spec)
         ref = dict(t3_plan=self.t3_key, tech_run="b" * 64, industry_run="c" * 64)
@@ -134,11 +188,12 @@ class Delivery(unittest.TestCase):
             matrix = dict(session=day, decision_at=CAL[day], reference="XLK",
                           symbols=["A", "B"], stable_updates=25, dcc=[1., .25, 1.])
             matrices.append(matrix)
+            sessions_by_day = list(self.sessions.values())
             forecast = dict(decision_at=CAL[day], own_return_5d=.01,
-                            execution_start="2018-01-05T14:30:00+00:00", end_at="2018-01-11T21:00:00+00:00")
+                            execution_start=sessions_by_day[i+1][0], end_at=sessions_by_day[i+5][1])
             forecasts = dict(SPY=forecast, QQQ=forecast)
             tech = signal.technology(panel(), ROUTE, AT, 0, MODELS) if i == 1 else None
-            broad = dict(session=day, decision_at=CAL[day], age_sessions=0, ranks=dict(A=-1, B=0, C=1))
+            broad = dict(session=day, decision_at=CAL[day], age_sessions=0, ranks=dict(XLK=0, XLC=0, C=1))
             rows.append(dict(as_of=CAL[day], T1=dict(environment=markets_by_date[i], forecasts=forecasts, missing={}),
                              T2=dict(technology=tech, industry=broad, dcc_digest=storage.digest(matrix))))
         with patch.object(signal, "decisions", return_value=rows), patch.object(signal, "matrices", return_value=matrices):
@@ -179,6 +234,7 @@ class Delivery(unittest.TestCase):
         rows = [dict(as_of=CAL[d], groups=groups) for d in DAYS[1:]]
         storage.write_lines(root / "decisions.jsonl", rows)
         storage.write(root / "receipt.json", dict(span, sha256=storage.file_hash(root / "decisions.jsonl")))
+        self._check_dynamic()
         for book in self.spec["books"]:
             paired = list(bt.t7_rows(self.project, self.key, book, "fixture", .45))
             self.assertEqual(len(paired), 2)
@@ -200,6 +256,53 @@ class Delivery(unittest.TestCase):
                 self.assertEqual(components["T3"], self.spec["books"][branch["name"]])
                 for k, source in self.spec["sources"].items():
                     self.assertEqual(components[k], source)
+
+    def _check_dynamic(self):
+        from tickmark import t7_position as position
+        theme = "semiconductors"
+        args = (self.project, self.key, "candidate", "fixture", .45)
+        with self.assertRaisesRegex(ValueError, "Missing unique"):
+            list(bt.allocation_rows(*args, themes=[theme]))
+        snapshots = {at: dict(available_at=at, source="fixture", groups={"XLK0": theme})
+                     for at in (CAL[d] for d in DAYS[1:])}
+        rows = list(bt.allocation_rows(*args, themes=[theme], technology_groups=snapshots))
+        pol = dict(rule=position.DIRECTION_BUDGET, market_asset="SPY", market_threshold=.02,
+                   max_equity_weight=.8, directions=["XLK", "XLC"], sector_scale=.5, themes=[theme])
+        sources = dict.fromkeys(position.SOURCES, "fixture")
+        sources.update(self.spec["sources"])
+        delivery = dict(schema=position.SCHEMA, kind="synthetic", exclusive_cutoff=signal.END,
+                        dynamic_budget_policy=pol, sources=sources, fixed_equity_budget=.45)
+        path = self.project.data / "training-input" / position.ROLE / "2018-01-03_2018-01-04_2018-01-04.jsonl"
+        path.parent.mkdir(parents=True)
+
+        def publish():
+            storage.write_lines(path, rows)
+            delivery["partitions"] = [dict(path=path.relative_to(self.project.data).as_posix(),
+                                          first=DAYS[1], last=DAYS[-1], last_knowledge_date=DAYS[-1],
+                                          sha256=storage.file_hash(path))]
+            storage.write(self.project.data / position.MANIFEST, delivery)
+            admitted = position._delivery(self.project.data, signal.END, "synthetic")
+            return position._publish(self.project, "development", *admitted)
+
+        # The T12 test fixture has no semiconductors rank. Preserve the XLK budget in cash.
+        result = publish()
+        targets = list(storage.read_lines(result["path"]))
+        dynamic = next(t for t in targets if t["variant"] == "dynamic_equal")
+        self.assertEqual(dynamic["cash_reasons"][theme], "missing_rank")
+        self.assertEqual(dynamic["unallocated_equity"], .25)
+        self.assertFalse(publish()["created"])
+        rows[0]["technology_groups"] = {}
+        with self.assertRaisesRegex(ValueError, "Missing unique"):
+            publish()
+        rows[0]["technology_groups"] = {"XLK0": theme}
+        rows[0]["allocation_context"]["T2"]["industry"]["decision_at"] = CAL[DAYS[0]]
+        with self.assertRaisesRegex(ValueError, "verified T1/T2"):
+            publish()
+
+    def test_calendar_change_is_rejected(self):
+        self.calendar_file.write_text("changed", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Changed shared"):
+            signal.session_windows(self.project, self.spec, CAL)
 
     def test_wrong_clock_grid_and_immutable_plan(self):
         with self.assertRaises(ValueError):

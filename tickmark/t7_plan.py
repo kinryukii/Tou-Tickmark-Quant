@@ -49,6 +49,8 @@ def make_plan(target, ledger, *, account_id, decision_at, account_available_at, 
     nav = None if missing_held else ledger.snapshot(prices)["nav_after_tax"]
     if nav is not None and nav < 0:
         raise ValueError("T7 cannot allocate a negative account NAV")
+    if review is not None:
+        review.bind_account(account_id, ledger)
     cash = (ledger.available_cash if review is None else
             review.funds(ledger, nav, prices, target.get("equity_limit", 1), fee))
     planning_budget = cash

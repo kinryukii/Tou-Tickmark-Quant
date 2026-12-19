@@ -99,7 +99,7 @@ def archive(layout):
                     base[f]=(f,None,lo,hi,key,None,stat.st_size,stat.st_mtime_ns)
     if any('moomoo' in str(f).lower() or r[3]>=li.END for f,r in base.items()):
         raise ValueError('Outside the study')
-    return [base[f] for f in sorted(base)]
+    return [base[f] for f in sorted(base, key=lambda p: (hm.history.is_supplement(p), p))]
 
 
 def extra(layout,mode):
@@ -206,7 +206,7 @@ def universe(layout,dirs,meta):
         wanted[d].update(funds.FUNDS)
     return hours,wanted
 
-def groups(stream,days,by_day,hours,key,hint,source,audit):
+def groups(stream,days,by_day,hours,key,hint,source,audit,*,supplement=False):
     reader=pq.ParquetFile(stream)
     fields=[key,'session','ts','open','close','volume']
     if not source:
@@ -222,7 +222,7 @@ def groups(stream,days,by_day,hours,key,hint,source,audit):
         cond=pc.and_(pc.is_in(day,value_set=pa.array(days)),pc.is_in(asset,value_set=names))
         if not source:
             cond=pc.and_(cond,pc.is_in(pc.cast(b['source'],pa.string()),value_set=pa.array(
-                                            [*hm.SOURCES,*hm.history.SOURCE_ALIAS])))
+                                            hm.source_labels(supplement))))
         if key=='holding_cusip':
             cond=pc.and_(cond,pc.equal(asset,pc.cast(b['traded_cusip'],pa.string())))
         b=b.filter(cond)
@@ -302,7 +302,10 @@ def project(tmp,layout,spec,files,dirs,meta,meter):
                     raise ValueError('Inconsistent historical digest')
                 signature.update(storage.encode([fid,sha]))
                 stream.seek(0)
-                result=groups(stream,sub,by_day,hours,key,hint,src,counts)
+                is_extra = hm.history.is_supplement(p)
+                if is_extra and not expected:
+                    raise ValueError('Historical minute supplement requires a supplier receipt')
+                result=groups(stream,sub,by_day,hours,key,hint,src,counts,supplement=is_extra)
                 if sig!=hm.history._stat_signature(stream):
                     raise ValueError('Source replaced')
             counts['files']+=1

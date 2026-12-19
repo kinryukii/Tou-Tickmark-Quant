@@ -1,5 +1,6 @@
 """T4 single-order algorithm configuration. No historical decisions, fitted state or storage."""
 from dataclasses import dataclass
+import re
 from datetime import date
 from typing import Callable
 from . import account, t4_tech_clock as clock
@@ -60,6 +61,25 @@ class Runtime:
     """read(asset, cohort, side, at) returns just the released features at that minute."""
     parameters: dict
     read: Callable
+    parameters_sha256: str | None = None
+    features_sha256: str | None = None
+
+
+def runtime_identity(runtime):
+    """Persist only caller-frozen release hashes and routing metadata, never live model objects."""
+    if (not isinstance(runtime, Runtime) or not callable(runtime.read)
+            or not isinstance(runtime.parameters, dict)
+            or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
+                   for value in (runtime.parameters_sha256, runtime.features_sha256))):
+        raise ValueError("Account replay requires frozen T4 parameter and feature SHA-256 identities")
+    routes = []
+    for key, p in sorted(runtime.parameters.items()):
+        if not isinstance(key, tuple) or len(key) != 3 or not isinstance(p, Parameters):
+            raise ValueError("Invalid T4 runtime parameter binding")
+        routes.append(dict(route=list(key), model_id=p.model_id, trained_through=p.trained_through,
+                           available_at=p.available_at, present=p.model is not None))
+    return dict(policy=POLICY, parameters_sha256=runtime.parameters_sha256,
+                features_sha256=runtime.features_sha256, routes=routes)
 
 
 def choose(inputs, side, quantity, at, runtime):
@@ -121,6 +141,7 @@ def check(plan, at, side, quantity, inputs, runtime):
         start = infer(method, par.model, frame, asset=inputs["asset"], side=side,
                       minute=minute, remaining=plan["deadline"]-minute)
         if start is not None:
+            plan["inferences"] = plan.get("inferences", 0) + 1
             return (method, group, "start_advantage", meta) if start else None
     meta["missing_method"] = method
     return IMMEDIATE, group, "missing_features", meta

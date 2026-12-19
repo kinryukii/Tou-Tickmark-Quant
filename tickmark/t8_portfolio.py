@@ -2,6 +2,10 @@
 import re
 from pathlib import Path
 from statistics import mean
+from collections import Counter
+
+from . import t8_diagnostics as diagnostics
+from .t8_diagnostics import bind_family
 
 from . import (account, data, evaluation, layout, pipeline, replay, storage, study, t7_position,
                m4_intraday, t4_routing, t6_backtest, t7_review)
@@ -19,7 +23,7 @@ BLOCKED = {"missing_decision_reference", "unconfirmed_execution_state", "missing
            "missing_scheduled_open", "no_execution_quote"} | m4_intraday.BLOCKED
 SCOPE_KEYS = {"schema", "scope", "kind", "study_id", "exclusive_cutoff", "first_decision", "end_at",
               "account_id", "execution_inputs", "scenario", "initial_cash_usd", "branches"}
-OPTIONAL_KEYS = {"t6_budget_source", "common_support", "execution_model", "paired_component", "account_rules"}
+OPTIONAL_KEYS = {"comparison_family", "t6_budget_source", "common_support", "execution_model", "paired_component", "account_rules"}
 
 
 def _execution(spec, branch):
@@ -32,6 +36,12 @@ def _execution(spec, branch):
         protection = c["T6"]
     elif c.get("T6") in t6_backtest.MODES:
         raise ValueError("Missing the frozen T6 budget source")
+    if branch.get("variant") in t7_position.THEORY_VARIANTS:
+        from . import t7_theory
+        if (c["T4"] != SIMPLE["T4"] or c["T5"] != t7_theory.HOLDING or c["T6"] != t7_theory.STOP
+                or "account_rules" in spec or protection):
+            raise ValueError("Theory requires its frozen scheduled exit and protection policies")
+        return None
     if c["T4"] == SIMPLE["T4"] and c["T5"] == SIMPLE["T5"]:
         if "account_rules" in spec:
             raise ValueError("Account review rules require an intraday release")
@@ -68,6 +78,12 @@ def _common_registration(spec):
     common["study_id"] = "common-" + storage.digest([spec["study_id"], support])[:40]
     common["execution_inputs"] = support["execution_inputs"]
     common["branches"] = [dict(b, run_id=support["position_runs"][b["name"]]) for b in spec["branches"]]
+    if "comparison_family" in spec:
+        group = spec["comparison_family"]
+        members = dict(group["members"])
+        members.pop(spec["study_id"])
+        members[common["study_id"]] = diagnostics._member(common)
+        common["comparison_family"] = dict(group, members=members)
     return common
 
 
@@ -77,7 +93,7 @@ def _settings(project, spec, scope):
     _keys(spec, SCOPE_KEYS | (OPTIONAL_KEYS & spec.keys()), "comparison")
     kind = "synthetic" if scope == "engineering" else "real"
     if (spec["schema"] != SCHEMA or spec["scope"] != scope or spec["kind"] != kind
-            or spec["scenario"] not in account.COST_SCENARIOS
+            or spec["scenario"] not in t7_position.POSITION_COSTS
             or spec.get("execution_model", account.VOLUME_CAPPED) not in account.EXECUTION_MODELS
             or not isinstance(spec["account_id"], str) or not spec["account_id"].strip()
             or account.positive(spec["initial_cash_usd"]) != account.positive(pipeline.CONFIG["initial_cash_usd"])):
@@ -140,6 +156,7 @@ def _settings(project, spec, scope):
                 raise ValueError("A T4 replacement must keep the same minute and capacity rules")
             if b["replaced"] in execution_only and b["run_id"] != role_names["complete"]["run_id"]:
                 raise ValueError("Execution substitution also changed the T7 publication")
+    diagnostics.family(spec)
     # Check both physical boundaries using receipts only, before opening any payload.
     bundle = project.path("results", scope, "execution_inputs", spec["execution_inputs"])
     admission = pipeline._position_execution_admission(bundle, scope, spec["execution_inputs"], limit)
@@ -162,16 +179,24 @@ def _settings(project, spec, scope):
 
 def _registered_sources(project, scope, spec, branch, receipt):
     sources = None
+    budgets, directions, nominees = [], [], {}
     for row in replay.iter_position_targets(project, scope, branch["run_id"], account_id=spec["account_id"],
             variant=branch["variant"], cutoff=spec["exclusive_cutoff"], expected_sha256=receipt["sha256"]):
         actual = row["sources"]
         if sources is not None and actual != sources:
             raise ValueError("T7 upstream identities changed within the registered path")
         sources = actual
+        if spec.get("paired_component") in ("T2","T3") or any(
+                b.get("replaced") in ("T2","T3") for b in spec["branches"]):
+            total, sleeves = diagnostics.budget_signature(row)
+            budgets.append(total)
+            directions.append(sleeves)
+            for sector, group in row.get("nomination_groups", {}).items():
+                nominees[(total[0], sector)] = group
     expected = dict(branch["components"], T6=spec.get("t6_budget_source", branch["components"]["T6"]))
     if not sources or any(sources[k] != expected[k] for k in ("T1", "T2", "T3", "T6")):
         raise ValueError("registered component versions differ from the consumed T7 publication")
-    return sources
+    return sources, (storage.digest(budgets), storage.digest(directions)), nominees
 
 
 def _source_paths(project, scope, branch, folder):
@@ -221,7 +246,7 @@ def _branch(project, scope, spec, b, result, eligible):
     saved = pipeline._verified_manifest(folder, M4_MEMBERS)
     identity = saved["identity"]
     expected = dict(scope=scope, account_id=spec["account_id"], execution_inputs=spec["execution_inputs"],
-                    initial_cash=pipeline.CONFIG["initial_cash_usd"], costs=account.COST_SCENARIOS[spec["scenario"]],
+                    initial_cash=pipeline.CONFIG["initial_cash_usd"], costs=t7_position.POSITION_COSTS[spec["scenario"]],
                     position_run=b["run_id"], variant=b["variant"], scenario=spec["scenario"])
     if (identity.get("execution") != _execution(spec, b)
             or identity["execution_model"] != spec.get("execution_model", account.VOLUME_CAPPED)
@@ -248,11 +273,23 @@ def _branch(project, scope, spec, b, result, eligible):
         raise ValueError("daily return requires positive net account value")
     exposures = [r["equity_weight"] for r in daily.values()]
     legs, events, blocked, represented = {}, {}, set(), set()
+    review_status, barriers, pressure = Counter(), Counter(), Counter()
+    risks, tax_bases, reasons = Counter(), Counter(), Counter()
     for plan in storage.read_lines(folder / "plans.jsonl"):
+        review = plan.get("portfolio_review", {})
+        if review:
+            review_status[review["status"]] += 1
+            for causes in review.get("batch", {}).get("barriers", {}).values():
+                barriers.update(set(causes))
+            pressure.update(review.get("binding_constraints", []))
+            risks.update(set(review.get("risk_sources", {}).values()))
+            if "tax_basis" in review:
+                tax_bases[review["tax_basis"]] += 1
         for asset, leg in plan["legs"].items():
             key = (replay._utc(plan["decision_at"]).isoformat(), asset)
             if key in legs:
                 raise ValueError("duplicate T7 plan leg in one account decision")
+            reasons[leg["reason"]] += 1
             legs[key] = (plan["plan_id"], leg)
     for row in storage.read_lines(folder / "trace.jsonl"):
         key = (replay._utc(row["decision_at"]).isoformat(), row["asset"])
@@ -274,7 +311,9 @@ def _branch(project, scope, spec, b, result, eligible):
     first_issue = next((dict(decision_at=key[0], asset=key[1], event=e) for key in sorted(events)
                         for e in events[key] if e["status"] in BLOCKED | {"partial", "unfilled", "terminal_unfilled",
                                                                        "funding_or_lot_limit"}), None)
-    return dict(name=b["name"], metrics={k: m[k] for k in (*METRICS, "timing_methods", "timing_reasons", "routes",
+    return dict(name=b["name"], allocation_audit=dict(status=dict(review_status),
+                risk_source_decisions=dict(risks), tax_basis_decisions=dict(tax_bases), leg_reasons=dict(reasons),
+                binding_decisions=dict(pressure), deferred_leg_causes=dict(barriers)), metrics={k: m[k] for k in (*METRICS, "t4_usage", "unconfirmed_orders", "timing_methods", "timing_reasons", "routes",
                 "batch_outcomes", "shadow_orders", "holding_reviews", "unpriced_orders", "t6_protection",
                 "mean_available_cash_fraction") if k in m}, replay_id=result["replay_id"], paths=paths,
                 components=_source_paths(project, scope, b, folder), reconciliation=attribution,
@@ -292,7 +331,8 @@ def _comparisons(spec, branches):
         (full, b["name"], b["replaced"]) for b in spec["branches"] if b["role"] == "replacement"]
     days = list(branches[full]["navs"])
     initial = float(spec["initial_cash_usd"])
-    summaries, differences = {}, {}
+    summaries, differences, log_paths = {}, {}, {}
+    family = diagnostics.family(spec)
     for candidate, ref, component in pairs:
         a, b = branches[candidate], branches[ref]
         if a["clocks"] != b["clocks"]:
@@ -305,9 +345,12 @@ def _comparisons(spec, branches):
         common = a["covered"] & b["covered"]
         covered = dict(full_tradable=a["coverage"]["full_eligible"], common_evidenced=len(common),
                        identical_support=common == a["covered"] == b["covered"],
-                       common_account_return_available=len(common) == a["coverage"]["full_eligible"])
+                       common_account_return_available=(len(common) == a["coverage"]["full_eligible"]
+                           and result.get("status") != "not_evaluable"))
         summary = dict(complete=candidate, reference=ref, component=component, coverage=covered,
                        first_plan_divergence=_case(a, b), decisions=evaluation.decision_differences(a, b), **result)
+        if component == "T3":
+            summary["nomination_changes"] = diagnostics.nomination_changes(a.get("nominees"), b.get("nominees"))
         if component == "T6" and "t6_budget_source" in spec:
             counts = a["metrics"]["t6_protection"]["counts"]
             uses = counts.get("triggers", 0)
@@ -326,7 +369,14 @@ def _comparisons(spec, branches):
                         if component == "T4" else methods["holding_reviews"])
                 summary["component_use"] = dict(branch=role, count=uses,
                     evidence="observed" if uses else "no_model_trigger" if component == "T4" else "no_holding_review")
+                if component == "T4" and "t4_usage" in methods:
+                    usage = methods["t4_usage"]
+                    summary["component_use"]["usage"] = usage
+                    if usage["inferred_batches"]:
+                        summary["component_use"]["evidence"] = "observed"
+                        summary["component_use"]["count"] = usage["inferred_batches"]
         if result.get("status") != "not_evaluable":
+            log_paths[name], summary["relative_wealth_growth"] = diagnostics.growth(a["navs"], b["navs"], days)
             last_a = last_b = initial
             path = []
             for day in days:
@@ -338,28 +388,37 @@ def _comparisons(spec, branches):
                            mean_daily_net_difference_bps=mean(path))
         summaries[name] = summary
     names = list(differences)
-    bands = _bands(list(zip(*(differences[n] for n in names))), names) if names else {}
+    bands = _bands(list(zip(*(differences[n] for n in names))), names, comparison_count=family["size"]) if names else {}
     for key, s in summaries.items():
         ci = {block: values[key] for block, values in bands.items() if key in values}
         status = ("not_evaluable" if key not in differences else
                   "estimated" if ci else "insufficient_paired_dates")
         s["uncertainty"] = dict(status=status, paired_dates=len(days), estimand="mean daily net return delta in bps",
                                 moving_block_95pct_family_intervals=ci, minimum_blocks=2)
+    diagnostics.growth_bounds(summaries, log_paths, family, days)
     return summaries
 
 
-def _plan(spec, releases):
-    impl = pipeline._implementation("t8_portfolio", "evaluation", "t3_rank_evaluation",
+def _plan(spec, releases, *, t4_runtime=None):
+    impl = pipeline._implementation("t8_portfolio", "t8_diagnostics", "evaluation", "t3_rank_evaluation",
                                     "pipeline", "replay", "account", "attribution", "t7_position", "t7_plan")
+    if any(b["variant"] in t7_position.THEORY_VARIANTS for b in spec["branches"]):
+        impl.update(pipeline._implementation("t7_review", "t7_theory", "t7_v1"))
     if any(_execution(spec, b) for b in spec["branches"]):
         impl.update(pipeline._implementation(*m4_intraday.MEMBERS))
         if "t6_budget_source" in spec:
             impl.update(pipeline._implementation(*m4_intraday.T6_MEMBERS))
-    return dict(registration=spec, implementation=impl, position_sha256={k: v["sha256"] for k,v in releases.items()})
+    plan = dict(registration=spec, implementation=impl, position_sha256={k: v["sha256"] for k,v in releases.items()},
+                family=diagnostics.family(spec))
+    if t4_runtime is not None:
+        if not any(b["components"]["T4"] == t4_routing.GROUPED for b in spec["branches"]):
+            raise ValueError("Unused T4 runtime")
+        plan["t4_runtime"] = t4_routing.core.runtime_identity(t4_runtime)
+    return plan
 
 
-def _run(project, scope, spec, releases):
-    plan = _plan(spec, releases)
+def _run(project, scope, spec, releases, *, reproduce=False, t4_runtime=None):
+    plan = _plan(spec, releases, t4_runtime=t4_runtime)
     lock = project.path("training", scope, "t8_portfolio", "registrations", spec["study_id"])
     storage.publish(lock, lambda temp: storage.write(temp / "registration.json", plan))
     if storage.read(lock / "registration.json") != plan:
@@ -369,10 +428,10 @@ def _run(project, scope, spec, releases):
     attempt = dict(protocol_id=identity, fit_identity={}, protocol=dict(target="T8", **plan))
     with study.track(project.scope("training", scope), "evaluation", attempt) as trial:
         if not output.is_dir():
-            account_sources, policy_keys = set(), {}
+            account_sources, policy_keys, budgets, nominees = set(), {}, {}, {}
             for b in spec["branches"]:
                 receipt = releases[b["run_id"]]
-                sources = _registered_sources(project, scope, spec, b, receipt)
+                sources, budgets[b["name"]], nominees[b["name"]] = _registered_sources(project, scope, spec, b, receipt)
                 account_sources.add((sources["account"], sources["universe"]))
                 policy_keys[b["name"]] = [receipt["implementation"], receipt.get("dynamic_budget_policy"),
                                           receipt.get("planning_policy")]
@@ -384,6 +443,10 @@ def _run(project, scope, spec, releases):
                     spec.get("paired_component") if b["role"] == "baseline" else None)
                 if changed is not None and changed != "T7" and policy_keys[b["name"]] != policy_keys[full]:
                     raise ValueError("single replacement also changed the frozen T7 policy")
+                if changed in ("T2", "T3"):
+                    width = 2 if changed == "T3" else 1
+                    if budgets[b["name"]][:width] != budgets[full][:width]:
+                        raise ValueError("single replacement changed the ex-ante T7 budget or decision grid")
         results, total_replays, bytes_created = {}, 0, 0
         for b in spec["branches"]:
             key = _key(spec, b)
@@ -391,7 +454,10 @@ def _run(project, scope, spec, releases):
                 continue
             result = pipeline.evaluate_position(scope_name=scope, execution_inputs=spec["execution_inputs"],
                      run_id=b["run_id"], account_id=spec["account_id"], variant=b["variant"], scenario=spec["scenario"],
-                     execution_model=spec.get("execution_model", account.VOLUME_CAPPED), execution=_execution(spec, b))
+                     execution_model=spec.get("execution_model", account.VOLUME_CAPPED), execution=_execution(spec, b),
+                     reproduce=reproduce,
+                     **({"t4_runtime":t4_runtime} if t4_runtime is not None and
+                        b["components"]["T4"] == t4_routing.GROUPED else {}))
             results[key] = result
             total_replays += int(result["created"])
             bytes_created += result["incremental_bytes"]
@@ -400,7 +466,7 @@ def _run(project, scope, spec, releases):
         common_result = None
         if common_spec:
             common_releases = _settings(project, common_spec, scope)
-            common_result = _run(project, scope, common_spec, common_releases)
+            common_result = _run(project, scope, common_spec, common_releases, reproduce=reproduce, t4_runtime=t4_runtime)
             total_replays += common_result["replay_count"]
             bytes_created += common_result["incremental_bytes"]
 
@@ -411,6 +477,8 @@ def _run(project, scope, spec, releases):
             branches = {b["name"]: _branch(project, scope, spec, b, results[_key(spec, b)], eligible)
                         for b in spec["branches"]}
             full = next(b["name"] for b in spec["branches"] if b["role"] == "complete")
+            for name, row in branches.items():
+                row["nominees"] = nominees[name]
             comparison = _comparisons(spec, branches)
             common = set.intersection(*(b["covered"] for b in branches.values()))
             if common_result:
@@ -437,25 +505,27 @@ def _run(project, scope, spec, releases):
                 pair["common_support_result"] = dict(source=common_source, evidenced=len(common),
                        after_tax_delta_usd=other.get("after_tax_delta"),
                        cumulative_return_difference_bps=other.get("cumulative_return_difference_bps"),
-                       uncertainty=other.get("uncertainty"))
+                       growth_screen=other.get("growth_screen"), uncertainty=other.get("uncertainty"))
             curve = [dict(day=day, nav_after_tax_usd={name: b["navs"][day] for name,b in branches.items()})
                      for day in branches[full]["navs"]]
-            hidden = {"covered", "legs", "events", "navs", "clocks"}
+            hidden = {"nominees", "covered", "legs", "events", "navs", "clocks"}
             summary = {name: {k:v for k,v in b.items() if k not in hidden} for name,b in branches.items()}
             tested = ([spec["paired_component"]] if "paired_component" in spec else
                       sorted({b["replaced"] for b in spec["branches"] if b["role"] == "replacement"}))
-            report = dict(schema=SCHEMA, registration=spec, registration_path=str(lock / "registration.json"),
+            report = dict(schema=SCHEMA, registration=spec, comparison_family=plan["family"],
+                          interactions=diagnostics.interactions(spec, branches), registration_path=str(lock / "registration.json"),
                           comparison_id=identity, scope=scope, kind=spec["kind"], currency="USD",
                           classification="engineering_synthetic" if scope == "engineering" else trial.classification,
                           study_registration_classification=trial.classification,
                           valuation_clock="last M4 valuation per UTC date; all intraday clocks matched",
                           branches=summary, comparisons=comparison, paired_net_curve=str(output / "curve.jsonl"),
                           common_coverage=dict(evidenced=len(common), full_tradable=len(eligible),
-                          common_account_return_available=common == eligible or common_result is not None),
+                          common_account_return_available=all(p["coverage"]["common_account_return_available"]
+                                                               for p in comparison.values())),
                           common_support_report=common_result["report_path"] if common_result else None,
                           tested_component_replacements=tested, untested_components=[s for s in COMPONENTS if s not in tested],
                           attribution_method="Complete minus named substitution on independent accounts; effects can interact.",
-                          uncertainty_method="999 paired moving-block draws on daily returns, seed 173; 5/20/40 dates, family adjusted.",
+                          uncertainty_method="999 paired moving-block draws, seed 173, 5/20/40 dates. Simple diagnostic intervals and one-sided log-growth bounds, family adjusted.",
                           evidence_boundary="Component inputs are T7 release references. Separate upstream model research is not a trading-path effect.")
             pipeline._artifact(temp, {"identity": identity}, {"curve.jsonl": curve}, {"report.json": report})
         created = storage.publish(output, build)
@@ -477,7 +547,8 @@ def _run(project, scope, spec, releases):
 
 def _engineering_registration(project):
     """Use the actual T7 fixture publisher and a compact, explicitly synthetic M4 execution bundle."""
-    version = storage.digest(pipeline._implementation("t8_portfolio", "t7_position", "pipeline", "replay",
+    version = storage.digest(pipeline._implementation("t8_portfolio", "t8_diagnostics", "t7_review",
+                                                      "t7_position", "pipeline", "replay",
                                                       "account", "attribution", "evaluation", "t3_rank_evaluation", "t7_plan"))
     folder = project.path("training", "engineering", "fixtures", "t8-portfolio-" + version[:20])
     def build(temp):
